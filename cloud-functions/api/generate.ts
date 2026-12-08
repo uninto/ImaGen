@@ -14,6 +14,15 @@ function sseResponse(frames: string | ReadableStream<Uint8Array>) {
   return new Response(frames, { headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } })
 }
 
+const MODELS = ['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst']
+/** 访客可选的 Images API 参数及取值；尺寸只开放 auto 与三个标准尺寸 */
+const OPTIONS: Record<string, string[]> = {
+  size: ['auto', '1024x1024', '1536x1024', '1024x1536'],
+  quality: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+  complexity: ['low', 'medium', 'high'],
+  background: ['auto', 'opaque', 'transparent'],
+}
+
 /** 云函数单次最长 120 秒（edgeone.json maxDuration）；留出余量推送超时事件并收尾。 */
 export const GENERATE_TIMEOUT_MS = 110_000
 
@@ -35,6 +44,17 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
     if (!Number.isInteger(n) || n < 1 || n > 4) return fail({ category: 'bad_request', message: '张数须为 1–4' })
     const outputFormat = body.outputFormat ?? 'png'
     if (outputFormat !== 'png' && outputFormat !== 'gif') return fail({ category: 'bad_request', message: '输出格式须为 png 或 gif' })
+    const model = body.model ?? 'gpt-image-2.6-flare'
+    if (!MODELS.includes(model)) return fail({ category: 'bad_request', message: '模型变体须为 flare 或 sunburst' })
+    // 访客可选参数：未给的不发，由上游取默认值
+    const options: Record<string, string> = {}
+    for (const [name, allowed] of Object.entries(OPTIONS)) {
+      const value = body[name]
+      if (value === undefined) continue
+      if (!allowed.includes(value)) return fail({ category: 'bad_request', message: `${name} 须为 ${allowed.join('、')} 之一` })
+      options[name] = value
+    }
+    if (options.background === 'transparent' && outputFormat === 'gif') return fail({ category: 'bad_request', message: 'GIF 不支持透明背景' })
 
     // 只有不带自带 Key 的请求走站点额度；IP 只取平台注入的 clientIp，不读访客可伪造的请求头
     let siteQuota: ReturnType<typeof createSiteQuota> | undefined
@@ -50,7 +70,9 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
         return fail({ category: 'quota_unavailable', message: '站点额度暂时无法核对，请稍后重试或填写自带 Key' })
       }
       if (!check.ok) {
-        return fail({ category: check.category, siteQuota: check.siteQuota, message: '今日站点额度已用完，北京时间 0 点重置；填写自带 Key 可继续使用' })
+        const { remaining } = check.siteQuota
+        const message = remaining ? `今日站点额度只剩 ${remaining} 张，不够本次的 ${n} 张` : '今日站点额度已用完'
+        return fail({ category: check.category, siteQuota: check.siteQuota, message: `${message}，北京时间 0 点重置；填写自带 Key 可继续使用` })
       }
     }
 
@@ -68,7 +90,7 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
         {
           method: 'POST',
           headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'gpt-image-2.6-flare', prompt, n, output_format: outputFormat, stream: true, partial_images: 2 }),
+          body: JSON.stringify({ model, prompt, n, output_format: outputFormat, ...options, stream: true, partial_images: 2 }),
         },
         { redact: (text) => text.replaceAll(apiKey, ownKey ? '[自带 Key]' : '[站点 Key]'), outputFormat, deadline, settle },
       ),

@@ -57,7 +57,7 @@ describe('生成接口：站点 Key', () => {
 
     const second = await callGenerate({ env: env(), store, body: { prompt: '猫', n: 2 } })
     expect(second.events).toEqual([
-      { event: 'error', data: expect.objectContaining({ category: 'quota_exhausted', siteQuota: { remaining: 1, limit: 5 }, message: expect.stringContaining('自带 Key') }) },
+      { event: 'error', data: expect.objectContaining({ category: 'quota_exhausted', siteQuota: { remaining: 1, limit: 5 }, message: expect.stringMatching(/只剩 1 张.*自带 Key/) }) },
     ])
     expect(up.requests).toHaveLength(1)
 

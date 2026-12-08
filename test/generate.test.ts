@@ -56,6 +56,33 @@ describe('生成接口：自带 Key 文生图', () => {
     expect(sent.body).toEqual({ model: 'gpt-image-2.6-flare', prompt: '一只橘猫', n: 1, output_format: 'png', stream: true, partial_images: 2 })
   })
 
+  it('访客选择的模型变体、尺寸、画质、complexity、背景原样传到上游', async () => {
+    upstream = await startFakeUpstream(() => ({
+      status: 200,
+      sse: [{ event: 'image_generation.completed', data: { type: 'image_generation.completed', b64_json: PNG_B64, usage: USAGE } }],
+    }))
+
+    const { events } = await callGenerate({
+      env: { OPENAI_BASE_URL: upstream.baseUrl },
+      ownKey: OWN_KEY,
+      body: { prompt: '一只橘猫', model: 'gpt-image-2.6-sunburst', size: '1536x1024', quality: 'high', complexity: 'low', background: 'transparent' },
+    })
+
+    expect(events.map((e) => e.event)).toEqual(['done'])
+    expect(upstream.requests[0].body).toEqual({
+      model: 'gpt-image-2.6-sunburst',
+      prompt: '一只橘猫',
+      n: 1,
+      output_format: 'png',
+      size: '1536x1024',
+      quality: 'high',
+      complexity: 'low',
+      background: 'transparent',
+      stream: true,
+      partial_images: 2,
+    })
+  })
+
   it('预览事件实时转发：上游还没结束时访客已收到第一张预览', async () => {
     let release!: () => void
     upstream = await startFakeUpstream(() => ({
@@ -163,6 +190,12 @@ describe('生成接口：自带 Key 文生图', () => {
     { name: '提示词不是字符串', ownKey: OWN_KEY, baseUrl: true, body: { prompt: 42 }, category: 'bad_request' },
     { name: '提示词超过 32000 字符', ownKey: OWN_KEY, baseUrl: true, body: { prompt: 'x'.repeat(32001) }, category: 'bad_request' },
     { name: '请求体不是 JSON', ownKey: OWN_KEY, baseUrl: true, body: undefined, category: 'bad_request' },
+    { name: '模型变体不在 flare、sunburst 之内', ownKey: OWN_KEY, baseUrl: true, body: { prompt: '猫', model: 'dall-e-3' }, category: 'bad_request' },
+    { name: '尺寸不受支持', ownKey: OWN_KEY, baseUrl: true, body: { prompt: '猫', size: '999x999' }, category: 'bad_request' },
+    { name: '画质不受支持', ownKey: OWN_KEY, baseUrl: true, body: { prompt: '猫', quality: 'ultra' }, category: 'bad_request' },
+    { name: 'complexity 不受支持', ownKey: OWN_KEY, baseUrl: true, body: { prompt: '猫', complexity: 'extreme' }, category: 'bad_request' },
+    { name: '背景不受支持', ownKey: OWN_KEY, baseUrl: true, body: { prompt: '猫', background: 'blurred' }, category: 'bad_request' },
+    { name: '透明背景配 GIF', ownKey: OWN_KEY, baseUrl: true, body: { prompt: '猫', background: 'transparent', outputFormat: 'gif' }, category: 'bad_request' },
   ])('$name 时不调用上游，推送 $category 错误事件', async ({ ownKey, baseUrl, body, category }) => {
     upstream = await startFakeUpstream(() => ({ status: 200, body: { data: [{ b64_json: PNG_B64 }] } }))
 

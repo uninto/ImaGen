@@ -1,12 +1,29 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { openWorkstation, type Generation, type Image, type ProjectSummary, type Workstation } from './workstation.ts'
+import { openWorkstation, type Generation, type Image, type ModelVariant, type ProjectSummary, type Workstation } from './workstation.ts'
 import { describeError, fetchSiteQuota, requestGeneration, type GenerateEvent, type SiteQuota } from './generateClient.ts'
 
 type Status = { kind: 'idle' } | { kind: 'generating' } | { kind: 'error'; message: string }
 
-// 生成接口目前固定这些参数（见 cloud-functions/api/generate.ts）
-const MODEL = 'gpt-image-2.6-flare'
-const PARAMS = { n: 1, output_format: 'png' }
+// 取值与生成接口的校验一致（见 cloud-functions/api/generate.ts）
+const MODELS: { value: ModelVariant; label: string }[] = [
+  { value: 'gpt-image-2.6-flare', label: 'flare（快速试错）' },
+  { value: 'gpt-image-2.6-sunburst', label: 'sunburst（细节精修）' },
+]
+const CHOICES = {
+  size: [['auto', '自动'], ['1024x1024', '方 1024×1024'], ['1536x1024', '横 1536×1024'], ['1024x1536', '竖 1024×1536']],
+  quality: [['auto', '自动'], ['low', '低'], ['medium', '中'], ['high', '高'], ['xhigh', '更高'], ['max', '最高']],
+  complexity: [['high', '高'], ['medium', '中'], ['low', '低']],
+  background: [['auto', '自动'], ['opaque', '不透明'], ['transparent', '透明']],
+} as const
+const CHOICE_LABELS: Record<keyof typeof CHOICES, string> = { size: '尺寸', quality: '画质', complexity: 'complexity', background: '背景' }
+type Options = { model: ModelVariant; n: number } & Record<keyof typeof CHOICES, string>
+const DEFAULT_OPTIONS: Options = { model: 'gpt-image-2.6-flare', n: 1, size: 'auto', quality: 'auto', complexity: 'high', background: 'auto' }
+
+/** 从生成记录恢复参数；早期记录只有 n 和 output_format，缺的项用默认值。 */
+function optionsOf(generation: Generation): Options {
+  const { size, quality, complexity, background, n } = { ...DEFAULT_OPTIONS, ...generation.params }
+  return { model: generation.model, n: Number(n), size: String(size), quality: String(quality), complexity: String(complexity), background: String(background) }
+}
 
 const imageUrl = (image: Image) => `data:image/${image.format === 'svg' ? 'svg+xml' : image.format};base64,${image.b64}`
 
@@ -21,6 +38,8 @@ export function App() {
   const [generations, setGenerations] = useState<Generation[]>([])
   const [detailId, setDetailId] = useState<string>()
   const [prompt, setPrompt] = useState('')
+  const [options, setOptions] = useState<Options>(DEFAULT_OPTIONS)
+  const [selectedImageId, setSelectedImageId] = useState<string>()
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   // undefined：查询中或查询失败；null：本站没有站点 Key
   const [siteQuota, setSiteQuota] = useState<SiteQuota | null>()
@@ -111,7 +130,7 @@ export function App() {
     setSavedKey(undefined)
   }
 
-  async function generate(prompt: string) {
+  async function generate(prompt: string, { model, ...params }: Options) {
     if ((!savedKey && siteQuota === null) || !workstation || !projectId) return
     const targetProjectId = projectId
     setStatus({ kind: 'generating' })
@@ -120,7 +139,7 @@ export function App() {
     try {
       let done: Extract<GenerateEvent, { event: 'done' }> | undefined
       let failed: Extract<GenerateEvent, { event: 'error' }> | undefined
-      await requestGeneration(prompt, savedKey, (e) => {
+      await requestGeneration({ prompt, model, ...params, outputFormat: 'png' }, savedKey, (e) => {
         if ((e.event === 'done' || e.event === 'error') && e.data.siteQuota) setSiteQuota(e.data.siteQuota)
         if (e.event === 'preview') setPreview({ src: `data:image/png;base64,${e.data.b64}`, index: e.data.index + 1 })
         else if (e.event === 'done') done = e
@@ -133,8 +152,8 @@ export function App() {
         try {
           generation = await workstation.recordGeneration(targetProjectId, {
             prompt,
-            model: MODEL,
-            params: PARAMS,
+            model,
+            params: { ...params, output_format: 'png' },
             input: { kind: 'none' },
             images,
           })
@@ -146,6 +165,7 @@ export function App() {
         if (targetProjectId === projectIdRef.current) {
           setGenerations((list) => [...list, generation])
           setDetailId(generation.id)
+          setSelectedImageId(undefined)
         }
         await refreshProjects()
         setStatus({ kind: 'idle' })
@@ -159,15 +179,19 @@ export function App() {
   }
 
   function startFrom(generation: Generation) {
-    // 生成接口目前参数固定，再生成只需沿用提示词；提示词留在输入框里方便微调后重试
+    // 提示词和参数留在表单里，方便微调后重试
+    const restored = optionsOf(generation)
     setPrompt(generation.prompt)
+    setOptions(restored)
     promptRef.current?.focus()
-    void generate(generation.prompt)
+    void generate(generation.prompt, restored)
   }
 
   const generating = status.kind === 'generating'
   const project = projects.find((p) => p.id === projectId)
   const detail = generations.find((g) => g.id === detailId)
+  const selectedImage = detail?.images.find((image) => image.id === selectedImageId) ?? detail?.images[0]
+  const selectedIndex = selectedImage && detail ? detail.images.indexOf(selectedImage) : 0
 
   return (
     <div className="layout">
@@ -230,9 +254,32 @@ export function App() {
           <p className="note">Key 只保存在这个浏览器里，生成时经本站服务器转发给 OpenAI，服务器不记录也不保存。</p>
         </section>
 
-        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(prompt))}>
+        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(prompt, options))}>
           <label htmlFor="prompt">提示词{project && <span className="note">（生成存入“{project.name}”）</span>}</label>
           <textarea ref={promptRef} id="prompt" rows={4} maxLength={32000} placeholder="描述你想要的图像" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+          <fieldset className="params">
+            <legend className="visually-hidden">生成参数</legend>
+            <label>
+              模型变体
+              <select value={options.model} onChange={(e) => setOptions({ ...options, model: e.target.value as ModelVariant })}>
+                {MODELS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+              </select>
+            </label>
+            {(Object.keys(CHOICES) as (keyof typeof CHOICES)[]).map((name) => (
+              <label key={name}>
+                {CHOICE_LABELS[name]}
+                <select value={options[name]} onChange={(e) => setOptions({ ...options, [name]: e.target.value })}>
+                  {CHOICES[name].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </label>
+            ))}
+            <label>
+              张数
+              <select value={options.n} onChange={(e) => setOptions({ ...options, n: Number(e.target.value) })}>
+                {[1, 2, 3, 4].map((n) => <option key={n} value={n}>{n} 张</option>)}
+              </select>
+            </label>
+          </fieldset>
           <div className="row end">
             {!project && <span className="note">先新建或选择一个项目</span>}
             {project && !savedKey && siteQuota === null && <span className="note">本站未提供站点 Key，先保存自带 Key 才能生成</span>}
@@ -275,7 +322,7 @@ export function App() {
               <ul className="history">
                 {[...generations].reverse().map((g) => (
                   <li key={g.id}>
-                    <button type="button" className="history-item" aria-pressed={g.id === detailId} onClick={() => setDetailId(g.id === detailId ? undefined : g.id)}>
+                    <button type="button" className="history-item" aria-pressed={g.id === detailId} onClick={() => (setDetailId(g.id === detailId ? undefined : g.id), setSelectedImageId(undefined))}>
                       <img src={imageUrl(g.images[0])} alt="" />
                       <span className="history-prompt">{g.prompt}</span>
                     </button>
@@ -302,14 +349,25 @@ export function App() {
               <dt>时间</dt>
               <dd>{new Date(detail.createdAt).toLocaleString()}</dd>
             </dl>
-            {detail.images.map((image, index) => (
-              <figure key={image.id}>
-                <img src={imageUrl(image)} alt={`第 ${index + 1} 张图像，提示词：${detail.prompt}`} />
+            {detail.images.length > 1 && (
+              <ul className="candidates" aria-label={`${detail.images.length} 张候选`}>
+                {detail.images.map((image, index) => (
+                  <li key={image.id}>
+                    <button type="button" className="candidate" aria-pressed={image === selectedImage} onClick={() => setSelectedImageId(image.id)}>
+                      <img src={imageUrl(image)} alt={`候选 ${index + 1}`} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {selectedImage && (
+              <figure>
+                <img src={imageUrl(selectedImage)} alt={`第 ${selectedIndex + 1} 张图像，提示词：${detail.prompt}`} />
                 <figcaption>
-                  <a href={imageUrl(image)} download={`imagen-${image.id}.${image.format}`}>下载第 {index + 1} 张</a>
+                  <a href={imageUrl(selectedImage)} download={`imagen-${selectedImage.id}.${selectedImage.format}`}>下载第 {selectedIndex + 1} 张</a>
                 </figcaption>
               </figure>
-            ))}
+            )}
           </section>
         )}
       </main>
