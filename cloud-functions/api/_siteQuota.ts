@@ -19,6 +19,10 @@ export interface PriceTable {
   maxInputTokensPerImage: number
   maxOutputTokensPerImage: number
   maxOutputTokensPerGif: number
+  /** SVG 作者模型（svg_usage）每 1M token 的美元价，输入输出同价计 */
+  svgPerMTok: number
+  /** 预检估算用的单次 SVG 作者模型 token 上限 */
+  maxSvgTokens: number
 }
 
 // 单价取自 OpenAI 价格页（gpt-image-2.6 两个变体同价，Images API 不适用缓存输入价）。
@@ -26,6 +30,7 @@ export interface PriceTable {
 // 默认值按历史高位取并留余量：gpt-image-1 high 最多 6240 token/张，gpt-image-2 high 约 $0.211/张（按 $30/M 约 7000 token）→ 取 10000。
 // GIF（默认 9 帧）的 token 量官方未给，按 9 帧 × 单张上限保守估。
 // 编辑请求的输入图像 token 上限同样不是官方数值：gpt-image-1 高输入保真度单张输入图约 6000 token 以内，留余量取 10000。
+// shortcut: SVG 作者模型的费率与 token 量官方未给，按图像输出价 $30/M、上限 50000 token 保守估；查到官方费率后改默认值。
 // 以上上限都可经 SITE_PRICE_TABLE 覆盖，应按线上实际 usage 校准。
 export const DEFAULT_PRICE_TABLE: PriceTable = {
   inputTextPerMTok: 5,
@@ -34,12 +39,16 @@ export const DEFAULT_PRICE_TABLE: PriceTable = {
   maxInputTokensPerImage: 10_000,
   maxOutputTokensPerImage: 10_000,
   maxOutputTokensPerGif: 90_000,
+  svgPerMTok: 30,
+  maxSvgTokens: 50_000,
 }
 
 /** 一次生成的预检输入：用于估算最多产出几张图像、最多花多少钱。 */
 export interface GenerationPlan {
   images: number
   gif: boolean
+  /** SVG 另有作者模型的用量（svg_usage），与图像 usage 分开计费 */
+  svg: boolean
   prompt: string
   /** 编辑请求随附的输入图像张数（生成为 0），按输入图像价计入最大花费 */
   inputImages: number
@@ -52,6 +61,15 @@ export interface Usage {
   input_tokens?: number
   input_tokens_details?: { text_tokens?: number; image_tokens?: number }
   output_tokens?: number
+  total_tokens?: number
+}
+
+/** SVG 应答里作者模型的用量；字段均可能缺失。 */
+export interface SvgUsage {
+  model?: string
+  input_tokens?: number
+  output_tokens?: number
+  reasoning_tokens?: number
   total_tokens?: number
 }
 
@@ -75,23 +93,27 @@ export function createSiteQuota({ store, now, dailyImageLimit, dailyBudgetUsd, p
   const used = async (ip: string) => (await store.get(imagesKey(ip))) ?? 0
   const status = (usedCount: number): SiteQuotaStatus => ({ remaining: Math.max(0, dailyImageLimit - usedCount), limit: dailyImageLimit })
 
-  /** 本次请求的最大花费（微美元）。输入文本 token 不会超过提示词的 UTF-8 字节数（BPE 每个 token 至少 1 字节）。 */
-  const maxCost = ({ images, gif, prompt, inputImages, partialImages }: GenerationPlan) =>
-    Math.ceil(
-      new TextEncoder().encode(prompt).length * prices.inputTextPerMTok +
-        inputImages * prices.maxInputTokensPerImage * prices.inputImagePerMTok +
-        images * ((gif ? prices.maxOutputTokensPerGif : prices.maxOutputTokensPerImage) + partialImages * 100) * prices.outputPerMTok,
-    )
+  /** 本次生成中图像模型部分的最大花费（微美元）。输入文本 token 不会超过提示词的 UTF-8 字节数（BPE 每个 token 至少 1 字节）。 */
+  const maxImageCost = ({ images, gif, prompt, inputImages, partialImages }: GenerationPlan) =>
+    new TextEncoder().encode(prompt).length * prices.inputTextPerMTok +
+    inputImages * prices.maxInputTokensPerImage * prices.inputImagePerMTok +
+    images * ((gif ? prices.maxOutputTokensPerGif : prices.maxOutputTokensPerImage) + partialImages * 100) * prices.outputPerMTok
+  /** SVG 作者模型部分（微美元）：按 svg_usage 的 total_tokens 记，缺失时按上限记 */
+  const svgCost = (plan: GenerationPlan, svgUsage?: SvgUsage) => (plan.svg ? (svgUsage?.total_tokens ?? prices.maxSvgTokens) * prices.svgPerMTok : 0)
+  const maxCost = (plan: GenerationPlan) => Math.ceil(maxImageCost(plan) + svgCost(plan))
 
   /** 实际花费（微美元）；没有可用 usage 时按预检估算的最大花费记，宁多勿少。 */
-  const actualCost = (plan: GenerationPlan, usage: Usage | undefined) => {
+  const actualCost = (plan: GenerationPlan, usage: Usage | undefined, svgUsage: SvgUsage | undefined) => {
     const input = usage?.input_tokens ?? 0
     const text = usage?.input_tokens_details?.text_tokens ?? 0
     // 缺 output_tokens 时把 total_tokens 全按输出价（最贵的一档）记
     const output = usage?.output_tokens ?? (usage?.input_tokens === undefined ? usage?.total_tokens : undefined)
-    if (output === undefined) return maxCost(plan)
     // 输入里非文本的部分按图像输入价记；输出 token 全按图像输出价记（官方文本输出无价）
-    return Math.ceil(text * prices.inputTextPerMTok + Math.max(0, input - text) * prices.inputImagePerMTok + output * prices.outputPerMTok)
+    const image =
+      output === undefined
+        ? maxImageCost(plan)
+        : text * prices.inputTextPerMTok + Math.max(0, input - text) * prices.inputImagePerMTok + output * prices.outputPerMTok
+    return Math.ceil(image + svgCost(plan, svgUsage))
   }
 
   return {
@@ -104,11 +126,11 @@ export function createSiteQuota({ store, now, dailyImageLimit, dailyBudgetUsd, p
       if (spent + cost > dailyBudgetUsd * 1e6) return { ok: false, category: 'budget_exceeded', maxCostUsd: cost / 1e6 }
       return { ok: true }
     },
-    /** 成功拿到图像后按实际张数和 usage 记账；失败或超时不调用。Blob 无事务，并发时接受少量超出。 */
-    async settle(ip: string, plan: GenerationPlan, images: number, usage: Usage | undefined): Promise<SiteQuotaStatus> {
+    /** 成功拿到图像后按实际张数、usage 和 svg_usage 记账；失败或超时不调用。Blob 无事务，并发时接受少量超出。 */
+    async settle(ip: string, plan: GenerationPlan, images: number, usage: Usage | undefined, svgUsage?: SvgUsage): Promise<SiteQuotaStatus> {
       const next = (await used(ip)) + images
       await store.set(imagesKey(ip), next)
-      await store.set(spendKey(), ((await store.get(spendKey())) ?? 0) + actualCost(plan, usage))
+      await store.set(spendKey(), ((await store.get(spendKey())) ?? 0) + actualCost(plan, usage, svgUsage))
       return status(next)
     },
     async remaining(ip: string): Promise<SiteQuotaStatus> {

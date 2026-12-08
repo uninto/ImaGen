@@ -139,6 +139,46 @@ describe('生成接口：全站每日预算', () => {
     expect((await callGenerate({ env: inputCapped, body: { prompt: '猫' } })).events[0].event).toBe('done')
   })
 
+  describe('SVG 另计作者模型用量（svg_usage）', () => {
+    /** 假上游：SVG 不走流式，一次性返回图像、usage 和可选的 svg_usage。 */
+    async function svgUpstream(svgUsage: unknown) {
+      upstream = await startFakeUpstream(() => ({ status: 200, body: { output_format: 'svg', data: [{ b64_json: IMG }], usage: smallUsage, ...(svgUsage !== undefined && { svg_usage: svgUsage }) } }))
+      return upstream
+    }
+    const svg = { prompt: '猫', outputFormat: 'svg' }
+
+    it('预检的最大花费含 SVG 作者模型上限：同样的预算放行 PNG、拒绝 SVG', async () => {
+      const up = await svgUpstream(undefined)
+      // SVG 无预览：3×5 + 1000×30 + 作者模型上限 1000×30 = 60015 > 60000；PNG 为 36015，放行
+      const svgCapped = env({ SITE_PRICE_TABLE: '{"maxOutputTokensPerImage":1000,"maxSvgTokens":1000,"svgPerMTok":30}' })
+      const rejected = await callGenerate({ env: svgCapped, body: svg })
+      expect(rejected.events[0]).toMatchObject({ event: 'error', data: { category: 'budget_exceeded' } })
+      expect(up.requests).toHaveLength(0)
+      await callGenerate({ env: svgCapped, body: { prompt: '猫', outputFormat: 'png' } })
+      expect(up.requests).toHaveLength(1)
+    })
+
+    // SVG 最大花费 = 3×5 + 1000×30 + 作者模型上限 × 10；实际花费 = 15050 + 作者模型 token × 10
+    it('结算计入 svg_usage：作者模型用量大，下一次 SVG 在发出前被拒绝', async () => {
+      const up = await svgUpstream({ input_tokens: 500, model: 'svg-author', output_tokens: 1500, reasoning_tokens: 0, total_tokens: 2000 })
+      const store = memoryStore()
+      // 上限 100 token：最大花费 31015；实际 15050 + 2000×10 = 35050，剩 24950 < 31015（若漏记 svg_usage 会剩 44950 而放行）
+      const priced = env({ SITE_PRICE_TABLE: '{"maxOutputTokensPerImage":1000,"maxSvgTokens":100,"svgPerMTok":10}' })
+      expect((await callGenerate({ env: priced, store, body: svg })).events[0].event).toBe('done')
+      expect((await callGenerate({ env: priced, store, body: svg })).events[0]).toMatchObject({ event: 'error', data: { category: 'budget_exceeded' } })
+      expect(up.requests).toHaveLength(1)
+    })
+
+    it('SVG 应答缺 svg_usage 时按作者模型上限扣减', async () => {
+      await svgUpstream(undefined)
+      const store = memoryStore()
+      // 上限 1000 token：最大花费 40015；实际 15050 + 1000×10 = 25050，剩 34950 < 40015（若不记会剩 44950 而放行）
+      const priced = env({ SITE_PRICE_TABLE: '{"maxOutputTokensPerImage":1000,"maxSvgTokens":1000,"svgPerMTok":10}' })
+      expect((await callGenerate({ env: priced, store, body: svg })).events[0].event).toBe('done')
+      expect((await callGenerate({ env: priced, store, body: svg })).events[0]).toMatchObject({ event: 'error', data: { category: 'budget_exceeded' } })
+    })
+  })
+
   it('自带 Key 不受全站预算限制', async () => {
     const up = await upstreamWithUsage(largeUsage)
     const { events } = await callGenerate({ env: env({ SITE_DAILY_BUDGET_USD: '0.000001' }), ownKey: 'sk-own-budget-test', body: { prompt: '猫', n: 4 } })

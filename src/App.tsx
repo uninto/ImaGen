@@ -1,15 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { openWorkstation, type DerivationNode, type Generation, type Image, type Material, type ModelVariant, type ProjectSummary, type Workstation } from './workstation.ts'
+import { findNode, openWorkstation, type DerivationNode, type Generation, type Image, type Material, type ModelVariant, type ProjectSummary, type Workstation } from './workstation.ts'
+import { EDITABLE_FORMATS, MODELS } from '../cloud-functions/api/_imageOptions.ts'
 import { describeError, fetchSiteQuota, requestGeneration, type EncodedImage, type GenerateEvent, type GenerateRequest, type OutputFormat, type SiteQuota } from './generateClient.ts'
 import { MarkupCanvas } from './MarkupCanvas.tsx'
 
 type Status = { kind: 'idle' } | { kind: 'generating' } | { kind: 'error'; message: string }
 
-// 取值与生成接口的校验一致（见 cloud-functions/api/generate.ts）
-const MODELS: { value: ModelVariant; label: string }[] = [
-  { value: 'gpt-image-2.6-flare', label: 'flare（快速试错）' },
-  { value: 'gpt-image-2.6-sunburst', label: 'sunburst（细节精修）' },
-]
+// 模型取值与生成接口共用（见 cloud-functions/api/_imageOptions.ts）；其余选项的取值与生成接口的校验一致（见 cloud-functions/api/generate.ts）
+const MODEL_LABELS: Record<ModelVariant, string> = { 'gpt-image-2.6-flare': 'flare（快速试错）', 'gpt-image-2.6-sunburst': 'sunburst（细节精修）' }
 const CHOICES = {
   size: [['auto', '自动'], ['1024x1024', '方 1024×1024'], ['1536x1024', '横 1536×1024'], ['1024x1536', '竖 1024×1536']],
   quality: [['auto', '自动'], ['low', '低'], ['medium', '中'], ['high', '高'], ['xhigh', '更高'], ['max', '最高']],
@@ -27,26 +25,24 @@ function optionsOf(generation: Generation): Options {
   return { model: generation.model, n: Number(n), size: String(size), quality: String(quality), complexity: String(complexity), background: String(background) }
 }
 
-type Request = GenerateRequest & Options
+type GenerateRequestWithOptions = GenerateRequest & Options
 
 /** 记入生成的参数：张数、尺寸等访客参数与输出格式，GIF 另记帧数；模型单独记。 */
-const paramsOf = ({ prompt, model, outputFormat, frameCount, ...params }: Request): Record<string, string | number> =>
+const paramsOf = ({ prompt, model, outputFormat, frameCount, ...params }: GenerateRequestWithOptions): Record<string, string | number> =>
   outputFormat === 'gif' ? { ...params, output_format: outputFormat, frame_count: frameCount ?? DEFAULT_FRAME_COUNT } : { ...params, output_format: outputFormat }
 
-const requestOf = (prompt: string, options: Options, outputFormat: OutputFormat, frameCount: number): Request =>
+const requestOf = (prompt: string, options: Options, outputFormat: OutputFormat, frameCount: number): GenerateRequestWithOptions =>
   outputFormat === 'gif' ? { prompt, ...options, outputFormat, frameCount } : { prompt, ...options, outputFormat }
 
 const flatten = (nodes: DerivationNode[]): Generation[] => nodes.flatMap((node) => [node.generation, ...flatten(node.children)])
 const descendantCount = (node: DerivationNode): number => node.children.reduce((sum, child) => sum + 1 + descendantCount(child), 0)
-const findNode = (nodes: DerivationNode[], id: string): DerivationNode | undefined =>
-  nodes.map((node) => (node.generation.id === id ? node : findNode(node.children, id))).find(Boolean)
 
 /** 编辑的源：本项目的一张图像（构成派生）或一个素材（不算派生）。 */
 type Source = { kind: 'image' | 'material'; id: string; b64: string; format: string }
 
-// 单张上传以 base64 发送会膨胀约 1/3，4MB 原图约 5.3MB，留给提示词和其余字段的余量在服务器 6MB 上限之内
+// 单张上传以 base64 发送会膨胀约 1/3，4MB 素材约 5.3MB，留给提示词和其余字段的余量在服务器 6MB 上限之内
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024
-const MATERIAL_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/webp': 'webp' }
+const MATERIAL_TYPES: Record<string, string> = Object.fromEntries(EDITABLE_FORMATS.map((format) => [`image/${format}`, format]))
 
 /** 读取访客选的图片文件；类型不受支持或过大时抛出可直接展示的错误。 */
 async function readUpload(file: File, types: Record<string, string>): Promise<EncodedImage> {
@@ -223,7 +219,7 @@ export function App() {
     }
   }
 
-  async function generate(request: Request, source?: Source, mask?: EncodedImage, markup?: string) {
+  async function generate(request: GenerateRequestWithOptions, source?: Source, mask?: EncodedImage, markup?: string) {
     const { prompt } = request
     if ((!savedKey && siteQuota === null) || !workstation || !projectId) return
     const targetProjectId = projectId
@@ -467,7 +463,7 @@ export function App() {
             <label>
               模型变体
               <select value={options.model} onChange={(e) => setOptions({ ...options, model: e.target.value as ModelVariant })}>
-                {MODELS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                {MODELS.map((model) => <option key={model} value={model}>{MODEL_LABELS[model]}</option>)}
               </select>
             </label>
             {(Object.keys(CHOICES) as (keyof typeof CHOICES)[]).map((name) => (
@@ -584,7 +580,7 @@ export function App() {
                 <img src={imageUrl(selectedImage)} alt={`第 ${selectedIndex + 1} 张图像，提示词：${detail.prompt}`} />
                 <figcaption>
                   <a href={imageUrl(selectedImage)} download={`imagen-${selectedImage.id}.${selectedImage.format}`}>下载第 {selectedIndex + 1} 张</a>
-                  <button type="button" className="link" disabled={(!savedKey && siteQuota === null) || generating || !['png', 'webp', 'jpeg'].includes(selectedImage.format)} title={['png', 'webp', 'jpeg'].includes(selectedImage.format) ? undefined : 'SVG、GIF 图像不能作为编辑源'} onClick={() => editFrom(selectedImage)}>以此图编辑</button>
+                  <button type="button" className="link" disabled={(!savedKey && siteQuota === null) || generating || !EDITABLE_FORMATS.includes(selectedImage.format)} title={EDITABLE_FORMATS.includes(selectedImage.format) ? undefined : 'SVG、GIF 图像不能作为编辑源'} onClick={() => editFrom(selectedImage)}>以此图编辑</button>
                 </figcaption>
               </figure>
             )}

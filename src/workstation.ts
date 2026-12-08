@@ -1,4 +1,5 @@
 // 工作站模块：浏览器端数据（项目、生成、图像、素材、自带 Key）的唯一入口，持久化在 IndexedDB。
+import type { ModelVariant } from '../cloud-functions/api/_imageOptions.ts'
 
 const DB_NAME = 'imagen'
 const SETTINGS = 'settings'
@@ -18,7 +19,7 @@ export interface ProjectSummary extends Project {
   thumbnail?: Image
 }
 
-export type ModelVariant = 'gpt-image-2.6-flare' | 'gpt-image-2.6-sunburst'
+export type { ModelVariant }
 
 /** 生成的输入来源：无输入、某张图像（构成派生）或某个素材。 */
 export type GenerationInput = { kind: 'none' } | { kind: 'image'; imageId: string } | { kind: 'material'; materialId: string }
@@ -87,7 +88,7 @@ export interface Workstation {
   close(): void
 }
 
-function settle<T>(request: IDBRequest<T>): Promise<T> {
+function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(request.error)
@@ -100,6 +101,10 @@ function completion(transaction: IDBTransaction): Promise<void> {
     transaction.onerror = transaction.onabort = () => reject(transaction.error)
   })
 }
+
+/** 在派生树里按生成 id 找节点。 */
+export const findNode = (nodes: DerivationNode[], id: string): DerivationNode | undefined =>
+  nodes.map((node) => (node.generation.id === id ? node : findNode(node.children, id))).find(Boolean)
 
 /** generations 须已按时间先后排序。 */
 function derivationTree(generations: Generation[]): DerivationNode[] {
@@ -126,7 +131,7 @@ export async function openWorkstation(): Promise<Workstation> {
     }
     if (event.oldVersion < 3) db.createObjectStore(MATERIALS, { keyPath: 'id' }).createIndex('projectId', 'projectId')
   }
-  const db = await settle(opening)
+  const db = await requestToPromise(opening)
   // 其他标签页升级库版本时让出连接，否则对方的打开会一直挂起
   db.onversionchange = () => db.close()
   const store = (name: string, mode: IDBTransactionMode) => db.transaction(name, mode).objectStore(name)
@@ -138,15 +143,15 @@ export async function openWorkstation(): Promise<Workstation> {
   return {
     async createProject(name) {
       const project: Project = { id: crypto.randomUUID(), name, createdAt: nextCreatedAt() }
-      await settle(store(PROJECTS, 'readwrite').add(project))
+      await requestToPromise(store(PROJECTS, 'readwrite').add(project))
       return project
     },
     async listProjects() {
       const transaction = db.transaction([PROJECTS, GENERATIONS], 'readonly')
       // shortcut: 为取缩略图读出全部生成（含图像数据），项目和历史很多时改为单独存缩略图
       const [projects, generations] = await Promise.all([
-        settle(transaction.objectStore(PROJECTS).getAll()) as Promise<Project[]>,
-        settle(transaction.objectStore(GENERATIONS).getAll()) as Promise<Generation[]>,
+        requestToPromise(transaction.objectStore(PROJECTS).getAll()) as Promise<Project[]>,
+        requestToPromise(transaction.objectStore(GENERATIONS).getAll()) as Promise<Generation[]>,
       ])
       const latest = new Map<string, Generation>()
       for (const generation of generations) {
@@ -159,16 +164,16 @@ export async function openWorkstation(): Promise<Workstation> {
     },
     async renameProject(id, name) {
       const projects = store(PROJECTS, 'readwrite')
-      const project = (await settle(projects.get(id))) as Project | undefined
+      const project = (await requestToPromise(projects.get(id))) as Project | undefined
       if (!project) throw new Error('项目不存在')
-      await settle(projects.put({ ...project, name }))
+      await requestToPromise(projects.put({ ...project, name }))
     },
     async deleteProject(id) {
       const transaction = db.transaction([PROJECTS, GENERATIONS, MATERIALS], 'readwrite')
       transaction.objectStore(PROJECTS).delete(id)
       for (const name of [GENERATIONS, MATERIALS]) {
         const owned = transaction.objectStore(name)
-        for (const key of await settle(owned.index('projectId').getAllKeys(id))) owned.delete(key)
+        for (const key of await requestToPromise(owned.index('projectId').getAllKeys(id))) owned.delete(key)
       }
       await completion(transaction)
     },
@@ -184,47 +189,46 @@ export async function openWorkstation(): Promise<Workstation> {
       const generations = transaction.objectStore(GENERATIONS)
       const { input } = draft
       if (input.kind === 'image') {
-        const siblings = (await settle(generations.index('projectId').getAll(projectId))) as Generation[]
+        const siblings = (await requestToPromise(generations.index('projectId').getAll(projectId))) as Generation[]
         if (!siblings.some((g) => g.images.some((image) => image.id === input.imageId))) throw new Error('派生的源图像不在本项目中')
       }
       if (input.kind === 'material') {
-        const material = (await settle(transaction.objectStore(MATERIALS).get(input.materialId))) as Material | undefined
+        const material = (await requestToPromise(transaction.objectStore(MATERIALS).get(input.materialId))) as Material | undefined
         if (material?.projectId !== projectId) throw new Error('所用素材不在本项目中')
       }
-      await settle(generations.add(generation))
+      await requestToPromise(generations.add(generation))
       return generation
     },
     async listGenerations(projectId) {
-      return byCreatedAt((await settle(store(GENERATIONS, 'readonly').index('projectId').getAll(projectId))) as Generation[])
+      return byCreatedAt((await requestToPromise(store(GENERATIONS, 'readonly').index('projectId').getAll(projectId))) as Generation[])
     },
     async readDerivationTree(projectId) {
-      return derivationTree(byCreatedAt((await settle(store(GENERATIONS, 'readonly').index('projectId').getAll(projectId))) as Generation[]))
+      return derivationTree(byCreatedAt((await requestToPromise(store(GENERATIONS, 'readonly').index('projectId').getAll(projectId))) as Generation[]))
     },
     async deleteGeneration(id) {
       const transaction = db.transaction(GENERATIONS, 'readwrite')
       const generations = transaction.objectStore(GENERATIONS)
-      const target = (await settle(generations.get(id))) as Generation | undefined
+      const target = (await requestToPromise(generations.get(id))) as Generation | undefined
       if (!target) throw new Error('生成不存在')
-      const all = byCreatedAt((await settle(generations.index('projectId').getAll(target.projectId))) as Generation[])
+      const all = byCreatedAt((await requestToPromise(generations.index('projectId').getAll(target.projectId))) as Generation[])
       const subtree = (node: DerivationNode): string[] => [node.generation.id, ...node.children.flatMap(subtree)]
-      const find = (nodes: DerivationNode[]): DerivationNode | undefined => nodes.map((n) => (n.generation.id === id ? n : find(n.children))).find(Boolean)
-      for (const doomed of subtree(find(derivationTree(all))!)) generations.delete(doomed)
+      for (const doomed of subtree(findNode(derivationTree(all), id)!)) generations.delete(doomed)
       await completion(transaction)
     },
     async saveMaterial(projectId, { b64, format }) {
       const material: Material = { id: crypto.randomUUID(), projectId, b64, format, createdAt: nextCreatedAt() }
-      await settle(store(MATERIALS, 'readwrite').add(material))
+      await requestToPromise(store(MATERIALS, 'readwrite').add(material))
       return material
     },
     async listMaterials(projectId) {
-      const materials = (await settle(store(MATERIALS, 'readonly').index('projectId').getAll(projectId))) as Material[]
+      const materials = (await requestToPromise(store(MATERIALS, 'readonly').index('projectId').getAll(projectId))) as Material[]
       return materials.sort((a, b) => a.createdAt - b.createdAt)
     },
-    readMaterial: (id) => settle(store(MATERIALS, 'readonly').get(id)) as Promise<Material | undefined>,
-    readGeneration: (id) => settle(store(GENERATIONS, 'readonly').get(id)) as Promise<Generation | undefined>,
-    saveOwnKey: async (key) => void (await settle(settings('readwrite').put(key, OWN_KEY))),
-    readOwnKey: async () => (await settle(settings('readonly').get(OWN_KEY))) as string | undefined,
-    clearOwnKey: async () => void (await settle(settings('readwrite').delete(OWN_KEY))),
+    readMaterial: (id) => requestToPromise(store(MATERIALS, 'readonly').get(id)) as Promise<Material | undefined>,
+    readGeneration: (id) => requestToPromise(store(GENERATIONS, 'readonly').get(id)) as Promise<Generation | undefined>,
+    saveOwnKey: async (key) => void (await requestToPromise(settings('readwrite').put(key, OWN_KEY))),
+    readOwnKey: async () => (await requestToPromise(settings('readonly').get(OWN_KEY))) as string | undefined,
+    clearOwnKey: async () => void (await requestToPromise(settings('readwrite').delete(OWN_KEY))),
     close: () => db.close(),
   }
 }

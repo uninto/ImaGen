@@ -1,6 +1,7 @@
 // 生成接口 POST /api/generate：经反代基址调 OpenAI Images API，以 SSE 返回。
 import { blobCountStore } from './_blobCountStore.ts'
-import { createSiteQuota, parseSiteQuotaConfig, type CountStore, type GenerationPlan, type Usage } from './_siteQuota.ts'
+import { EDITABLE_FORMATS, MODELS } from './_imageOptions.ts'
+import { createSiteQuota, parseSiteQuotaConfig, type CountStore, type GenerationPlan, type SvgUsage, type Usage } from './_siteQuota.ts'
 
 interface GenerateContext {
   request: Request
@@ -14,7 +15,6 @@ function sseResponse(frames: string | ReadableStream<Uint8Array>) {
   return new Response(frames, { headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } })
 }
 
-const MODELS = ['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst']
 /** 访客可选的 Images API 参数及取值；尺寸只开放 auto 与三个标准尺寸 */
 const OPTIONS: Record<string, string[]> = {
   size: ['auto', '1024x1024', '1536x1024', '1024x1536'],
@@ -25,8 +25,6 @@ const OPTIONS: Record<string, string[]> = {
 
 /** 云函数单次最长 120 秒（edgeone.json maxDuration）；留出余量推送超时事件并收尾。 */
 export const GENERATE_TIMEOUT_MS = 110_000
-
-const EDITABLE_FORMATS = ['png', 'webp', 'jpeg']
 
 export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: { store: CountStore; now: () => Date; timeoutMs?: number }) {
   return async ({ request, env, clientIp }: GenerateContext): Promise<Response> => {
@@ -99,7 +97,7 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
       if (!clientIp) return fail({ category: 'config', message: '无法识别访客地址，站点 Key 暂不可用，请填写自带 Key' })
       siteQuota = createSiteQuota({ ...config, store, now })
       // 一个 GIF 是 1 张图像，最多产出 n 张
-      plan = { images: n, gif: outputFormat === 'gif', prompt, inputImages: image ? 1 : 0, partialImages }
+      plan = { images: n, gif: outputFormat === 'gif', svg: outputFormat === 'svg', prompt, inputImages: image ? 1 : 0, partialImages }
       const check = await siteQuota.preflight(clientIp, plan).catch((error) => error as Error)
       if (check instanceof Error) {
         console.error('站点额度预检失败', check.message)
@@ -108,7 +106,7 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
       if (!check.ok && check.category === 'budget_exceeded') {
         return fail({
           category: check.category,
-          message: `全站今日预算不足以支付本次请求（预估最多 $${check.maxCostUsd.toFixed(2)}）。可减少张数后重试，或填写自带 Key；北京时间 0 点重置`,
+          message: `全站今日预算不足以支付本次生成（预估最多 $${check.maxCostUsd.toFixed(2)}）。可减少张数后重试，或填写自带 Key；北京时间 0 点重置`,
         })
       }
       if (!check.ok) {
@@ -120,8 +118,8 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
 
     // 只在上游完成并返回图像后按实际张数结算；失败、超时不结算。记账失败不收回已产出的图像，但要留下记录
     const settle = siteQuota
-      ? (count: number, usage: Usage | undefined) =>
-          siteQuota.settle(clientIp!, plan!, count, usage).catch((error: Error) => {
+      ? (count: number, usage: Usage | undefined, svgUsage: SvgUsage | undefined) =>
+          siteQuota.settle(clientIp!, plan!, count, usage, svgUsage).catch((error: Error) => {
             console.error('站点额度结算失败', error.message)
             return undefined
           })
@@ -134,10 +132,19 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
           headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
           body: JSON.stringify(upstreamBody),
         },
-        { redact: (text) => text.replaceAll(apiKey, ownKey ? '[自带 Key]' : '[站点 Key]'), outputFormat, stream, deadline, settle },
+        { redact: (text) => redactKey(text, apiKey, ownKey ? '[自带 Key]' : '[站点 Key]'), outputFormat, stream, deadline, settle },
       ),
     )
   }
+}
+
+/** 抹掉文本里回显的 Key：完整 Key、带 ** 或 … 的掩码形式（如 sk-****abcd），以及单独出现的 Key 尾 4 位。宁可多抹。 */
+function redactKey(text: string, key: string, label: string) {
+  const tail = key.slice(-4).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return text
+    .replaceAll(key, label)
+    .replace(/[\w-]*(?:\*{2,}|…)[\w-]*/g, label)
+    .replace(new RegExp(`(?<![\\w-])${tail}(?![\\w-])`, 'g'), label)
 }
 
 /** 调上游并把它的 SSE 流逐帧转成生成接口的事件：preview*，然后 done 或 error。 */
@@ -148,8 +155,8 @@ interface RelayOptions {
   /** false 时上游一次性返回 JSON（data[].b64_json），没有预览事件 */
   stream: boolean
   deadline: number
-  /** 站点 Key 请求：完成时按图像张数和 usage 结算，结果随完成事件返回 */
-  settle?: (count: number, usage: Usage | undefined) => Promise<unknown>
+  /** 站点 Key 请求：完成时按图像张数、usage 和 svg_usage 结算，结果随完成事件返回 */
+  settle?: (count: number, usage: Usage | undefined, svgUsage: SvgUsage | undefined) => Promise<unknown>
 }
 
 function relayGeneration(url: string, init: RequestInit, { redact, outputFormat, stream, deadline, settle }: RelayOptions): ReadableStream<Uint8Array> {
@@ -175,7 +182,7 @@ function relayGeneration(url: string, init: RequestInit, { redact, outputFormat,
         const images: { b64: string; format: string }[] = []
         // n>1 时每张图各有一个 completed 事件；各自的 usage 是单张还是累计未见文档，按单张累加（宁多勿少）
         let usage: Usage | undefined
-        let svgUsage: unknown
+        let svgUsage: SvgUsage | undefined
         try {
           if (!stream) {
             const result = await upstream.json()
@@ -198,7 +205,7 @@ function relayGeneration(url: string, init: RequestInit, { redact, outputFormat,
         if (!images.length) return send('error', { category: 'upstream', message: '上游应答已结束但没有返回图像' })
         const done = svgUsage ? { images, usage, svgUsage } : { images, usage }
         if (!settle) return send('done', done)
-        send('done', { ...done, siteQuota: await settle(images.length, usage) })
+        send('done', { ...done, siteQuota: await settle(images.length, usage, svgUsage) })
       }
       run()
         .catch(() => {}) // 访客已断开时 enqueue 会抛错，无处可报

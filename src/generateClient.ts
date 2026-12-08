@@ -79,7 +79,7 @@ export async function requestGeneration(
 
 const UPSTREAM_HINTS: Record<string, string> = {
   invalid_key: 'OpenAI 拒绝了这个 Key：Key 无效或已被撤销。请检查后重新保存。',
-  moderation_blocked: '提示词或生成结果未通过 OpenAI 的内容审核，请修改提示词后重试。',
+  moderation_blocked: '提示词或生成的图像未通过 OpenAI 的内容审核，请修改提示词后重试。',
   insufficient_balance: 'OpenAI 账户余额不足或已达花费上限，请到 OpenAI 后台充值或调整上限。',
   rate_limited: '请求过于频繁，被 OpenAI 限流，请稍等片刻再试。',
   unavailable: 'OpenAI 暂时不可用，请稍后重试。',

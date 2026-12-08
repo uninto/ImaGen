@@ -154,6 +154,26 @@ describe('生成接口：自带 Key 文生图', () => {
     expect(text).not.toContain(OWN_KEY)
   })
 
+  const SITE_KEY = 'sk-site-mask-test-wxyz9876'
+  it.each([
+    { name: '自带 Key 的前缀加尾号掩码', key: OWN_KEY, ownKey: true, echo: (k: string) => `Incorrect API key provided: ${k.slice(0, 3)}****${k.slice(-4)}.` },
+    { name: '自带 Key 的尾号', key: OWN_KEY, ownKey: true, echo: (k: string) => `The API key ending in ${k.slice(-4)} was revoked.` },
+    { name: '站点 Key 的前缀加尾号掩码', key: SITE_KEY, ownKey: false, echo: (k: string) => `Incorrect API key provided: ${k.slice(0, 8)}************${k.slice(-4)}.` },
+    { name: '站点 Key 的尾号', key: SITE_KEY, ownKey: false, echo: (k: string) => `The API key ending in ${k.slice(-4)} was revoked.` },
+  ])('上游错误信息回显 $name 时，也抹掉，不出现在错误信息中', async ({ key, ownKey, echo }) => {
+    upstream = await startFakeUpstream(() => ({ status: 401, body: { error: { message: echo(key), type: 'invalid_request_error', code: 'invalid_api_key' } } }))
+
+    const { events } = await callGenerate({
+      env: { OPENAI_BASE_URL: upstream.baseUrl, OPENAI_SITE_KEY: SITE_KEY },
+      ...(ownKey && { ownKey: key }),
+      body: { prompt: '一只橘猫' },
+    })
+
+    expect(events[0].data).toMatchObject({ category: 'upstream', reason: 'invalid_key' })
+    expect(events[0].data.message).toContain(ownKey ? '[自带 Key]' : '[站点 Key]')
+    expect(events[0].data.message).not.toContain(key.slice(-4))
+  })
+
   it('上游在流中推送错误时，推送已分类的上游错误事件，Key 不出现在错误信息中', async () => {
     upstream = await startFakeUpstream(() => ({
       status: 200,
