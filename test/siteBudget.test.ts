@@ -129,6 +129,16 @@ describe('生成接口：全站每日预算', () => {
     expect((await callGenerate({ env: gifCapped, body: { prompt: '猫' } })).events[0].event).toBe('done')
   })
 
+  it('编辑请求把输入图像按输入图像 token 上限计入最大花费', async () => {
+    const up = await upstreamWithUsage(smallUsage)
+    // 输入图像上限 3000 token × 8 = 24000 微美元：生成最大花费 36015 放行，编辑 60015 > 60000 被拒
+    const inputCapped = env({ SITE_PRICE_TABLE: '{"maxOutputTokensPerImage":1000,"maxInputTokensPerImage":3000}' })
+    const editing = await callGenerate({ env: inputCapped, body: { prompt: '猫', image: { b64: IMG, format: 'png' } } })
+    expect(editing.events[0]).toMatchObject({ event: 'error', data: { category: 'budget_exceeded' } })
+    expect(up.requests).toHaveLength(0)
+    expect((await callGenerate({ env: inputCapped, body: { prompt: '猫' } })).events[0].event).toBe('done')
+  })
+
   it('自带 Key 不受全站预算限制', async () => {
     const up = await upstreamWithUsage(largeUsage)
     const { events } = await callGenerate({ env: env({ SITE_DAILY_BUDGET_USD: '0.000001' }), ownKey: 'sk-own-budget-test', body: { prompt: '猫', n: 4 } })

@@ -11,11 +11,12 @@ export interface SiteQuotaStatus {
   limit: number
 }
 
-/** 价格表：单价为每 1M token 的美元价；输出 token 上限只用于预检估算最大花费。 */
+/** 价格表：单价为每 1M token 的美元价；输入图像与输出 token 上限只用于预检估算最大花费。 */
 export interface PriceTable {
   inputTextPerMTok: number
   inputImagePerMTok: number
   outputPerMTok: number
+  maxInputTokensPerImage: number
   maxOutputTokensPerImage: number
   maxOutputTokensPerGif: number
 }
@@ -23,11 +24,14 @@ export interface PriceTable {
 // 单价取自 OpenAI 价格页（gpt-image-2.6 两个变体同价，Images API 不适用缓存输入价）。
 // 输出 token 上限不是官方数值：官方只给交互式计算器，没有 2.6 各尺寸×画质的静态 token 表。
 // 默认值按历史高位取并留余量：gpt-image-1 high 最多 6240 token/张，gpt-image-2 high 约 $0.211/张（按 $30/M 约 7000 token）→ 取 10000。
-// GIF（默认 9 帧）的 token 量官方未给，按 9 帧 × 单张上限保守估。两项都可经 SITE_PRICE_TABLE 覆盖，应按线上实际 usage 校准。
+// GIF（默认 9 帧）的 token 量官方未给，按 9 帧 × 单张上限保守估。
+// 编辑请求的输入图像 token 上限同样不是官方数值：gpt-image-1 高输入保真度单张输入图约 6000 token 以内，留余量取 10000。
+// 以上上限都可经 SITE_PRICE_TABLE 覆盖，应按线上实际 usage 校准。
 export const DEFAULT_PRICE_TABLE: PriceTable = {
   inputTextPerMTok: 5,
   inputImagePerMTok: 8,
   outputPerMTok: 30,
+  maxInputTokensPerImage: 10_000,
   maxOutputTokensPerImage: 10_000,
   maxOutputTokensPerGif: 90_000,
 }
@@ -37,6 +41,8 @@ export interface GenerationPlan {
   images: number
   gif: boolean
   prompt: string
+  /** 编辑请求随附的输入图像张数（生成为 0），按输入图像价计入最大花费 */
+  inputImages: number
   /** 每张中间预览图另计 100 个输出 token（OpenAI 图像生成指南） */
   partialImages: number
 }
@@ -70,9 +76,10 @@ export function createSiteQuota({ store, now, dailyImageLimit, dailyBudgetUsd, p
   const status = (usedCount: number): SiteQuotaStatus => ({ remaining: Math.max(0, dailyImageLimit - usedCount), limit: dailyImageLimit })
 
   /** 本次请求的最大花费（微美元）。输入文本 token 不会超过提示词的 UTF-8 字节数（BPE 每个 token 至少 1 字节）。 */
-  const maxCost = ({ images, gif, prompt, partialImages }: GenerationPlan) =>
+  const maxCost = ({ images, gif, prompt, inputImages, partialImages }: GenerationPlan) =>
     Math.ceil(
       new TextEncoder().encode(prompt).length * prices.inputTextPerMTok +
+        inputImages * prices.maxInputTokensPerImage * prices.inputImagePerMTok +
         images * ((gif ? prices.maxOutputTokensPerGif : prices.maxOutputTokensPerImage) + partialImages * 100) * prices.outputPerMTok,
     )
 

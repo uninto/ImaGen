@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { openWorkstation } from '../src/workstation.ts'
+import { openWorkstation, type DerivationNode } from '../src/workstation.ts'
 
 beforeEach(() => {
   globalThis.indexedDB = new IDBFactory()
@@ -110,6 +110,77 @@ describe('工作站模块：删除项目', () => {
     expect((await reopened.listProjects()).map((p) => p.id)).toEqual([kept.id])
     expect(await reopened.readGeneration(doomedGeneration.id)).toBeUndefined()
     expect(await reopened.listGenerations(kept.id)).toEqual([keptGeneration])
+  })
+})
+
+const derivedFrom = (imageId: string) => ({ ...draft, images: [{ b64: 'ZGVyaXZlZA==', format: 'png' }], input: { kind: 'image' as const, imageId } })
+const ids = (nodes: DerivationNode[]): unknown[] => nodes.map((node) => (node.children.length ? [node.generation.id, ids(node.children)] : node.generation.id))
+
+describe('工作站模块：派生树', () => {
+  it('以图像为输入的生成挂在该图像所属生成之下，同一图像的多个派生按时间先后并列；无输入和以素材为输入的生成是根', async () => {
+    const workstation = await openWorkstation()
+    const project = await workstation.createProject('猫')
+    const root = await workstation.recordGeneration(project.id, draft)
+    const fromFirst = await workstation.recordGeneration(project.id, derivedFrom(root.images[0].id))
+    const fromSecond = await workstation.recordGeneration(project.id, derivedFrom(root.images[1].id))
+    const fromFirstAgain = await workstation.recordGeneration(project.id, derivedFrom(root.images[0].id))
+    const grandchild = await workstation.recordGeneration(project.id, derivedFrom(fromSecond.images[0].id))
+    const fromMaterial = await workstation.recordGeneration(project.id, { ...draft, input: { kind: 'material', materialId: 'm-1' } })
+
+    const tree = await (await reopen(workstation)).readDerivationTree(project.id)
+    expect(ids(tree)).toEqual([[root.id, [fromFirst.id, [fromSecond.id, [grandchild.id]], fromFirstAgain.id]], fromMaterial.id])
+    expect(tree[0].generation).toEqual(root)
+  })
+
+  it('树只包含本项目的生成', async () => {
+    const workstation = await openWorkstation()
+    const mine = await workstation.createProject('甲')
+    const other = await workstation.createProject('乙')
+    const kept = await workstation.recordGeneration(mine.id, draft)
+    await workstation.recordGeneration(other.id, draft)
+    expect(ids(await workstation.readDerivationTree(mine.id))).toEqual([kept.id])
+  })
+
+  it('不能以其他项目或不存在的图像为输入记录派生', async () => {
+    const workstation = await openWorkstation()
+    const mine = await workstation.createProject('甲')
+    const other = await workstation.createProject('乙')
+    const elsewhere = await workstation.recordGeneration(other.id, draft)
+    await expect(workstation.recordGeneration(mine.id, derivedFrom(elsewhere.images[0].id))).rejects.toThrow()
+    await expect(workstation.recordGeneration(mine.id, derivedFrom('missing'))).rejects.toThrow()
+    expect(await workstation.listGenerations(mine.id)).toEqual([])
+  })
+})
+
+describe('工作站模块：删除生成', () => {
+  it('删除一次生成时连同它的整棵派生子树一起删除，兄弟分支、上级和其他项目不受影响', async () => {
+    const workstation = await openWorkstation()
+    const project = await workstation.createProject('猫')
+    const other = await workstation.createProject('狗')
+    const root = await workstation.recordGeneration(project.id, draft)
+    const doomed = await workstation.recordGeneration(project.id, derivedFrom(root.images[0].id))
+    const sibling = await workstation.recordGeneration(project.id, derivedFrom(root.images[1].id))
+    const child = await workstation.recordGeneration(project.id, derivedFrom(doomed.images[0].id))
+    const grandchild = await workstation.recordGeneration(project.id, derivedFrom(child.images[0].id))
+    const elsewhere = await workstation.recordGeneration(other.id, draft)
+
+    await workstation.deleteGeneration(doomed.id)
+
+    const reopened = await reopen(workstation)
+    expect(ids(await reopened.readDerivationTree(project.id))).toEqual([[root.id, [sibling.id]]])
+    for (const gone of [doomed, child, grandchild]) expect(await reopened.readGeneration(gone.id)).toBeUndefined()
+    expect(await reopened.listGenerations(other.id)).toEqual([elsewhere])
+  })
+
+  it('删除后项目缩略图随之更新', async () => {
+    const workstation = await openWorkstation()
+    const project = await workstation.createProject('猫')
+    const root = await workstation.recordGeneration(project.id, draft)
+    const latest = await workstation.recordGeneration(project.id, derivedFrom(root.images[0].id))
+    await workstation.deleteGeneration(latest.id)
+    expect((await workstation.listProjects())[0].thumbnail).toEqual(root.images[0])
+    await workstation.deleteGeneration(root.id)
+    expect((await workstation.listProjects())[0].thumbnail).toBeUndefined()
   })
 })
 

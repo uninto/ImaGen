@@ -17,6 +17,8 @@ function sseResponse(frames: string | ReadableStream<Uint8Array>) {
 /** 云函数单次最长 120 秒（edgeone.json maxDuration）；留出余量推送超时事件并收尾。 */
 export const GENERATE_TIMEOUT_MS = 110_000
 
+const EDITABLE_FORMATS = ['png', 'webp', 'jpeg']
+
 export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: { store: CountStore; now: () => Date; timeoutMs?: number }) {
   return async ({ request, env, clientIp }: GenerateContext): Promise<Response> => {
     const deadline = Date.now() + timeoutMs
@@ -28,16 +30,22 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
     if (!baseUrl) return fail({ category: 'config', message: '服务端未配置 OpenAI 反代基址' })
     const body = await request.json().catch(() => undefined)
     const prompt = body?.prompt
+    const image = body?.image
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 32000) {
       return fail({ category: 'bad_request', message: '提示词须为 1–32000 字符的文本' })
     }
+    // 带源图像即为编辑：走 Images 编辑端点（显式指定 flare，编辑端点缺省是 sunburst）
+    if (image !== undefined && !(typeof image?.b64 === 'string' && image.b64 && EDITABLE_FORMATS.includes(image.format))) {
+      return fail({ category: 'bad_request', message: '源图像须为 png、webp 或 jpeg 的 base64 数据' })
+    }
+    const edit = image ? { images: [{ image_url: `data:image/${image.format};base64,${image.b64}` }] } : {}
     const n = body.n ?? 1
     if (!Number.isInteger(n) || n < 1 || n > 4) return fail({ category: 'bad_request', message: '张数须为 1–4' })
     const outputFormat = body.outputFormat ?? 'png'
     if (outputFormat !== 'png' && outputFormat !== 'gif') return fail({ category: 'bad_request', message: '输出格式须为 png 或 gif' })
 
     const partialImages = 2
-    // 只有不带自带 Key 的请求走站点额度；IP 只取平台注入的 clientIp，不读访客可伪造的请求头
+    // 只有不带自带 Key 的请求（生成与编辑）走站点额度；IP 只取平台注入的 clientIp，不读访客可伪造的请求头
     let siteQuota: ReturnType<typeof createSiteQuota> | undefined
     let plan: GenerationPlan | undefined
     if (!ownKey) {
@@ -46,7 +54,7 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
       if (!clientIp) return fail({ category: 'config', message: '无法识别访客地址，站点 Key 暂不可用，请填写自带 Key' })
       siteQuota = createSiteQuota({ ...config, store, now })
       // 一个 GIF 是 1 张图像，最多产出 n 张
-      plan = { images: n, gif: outputFormat === 'gif', prompt, partialImages }
+      plan = { images: n, gif: outputFormat === 'gif', prompt, inputImages: image ? 1 : 0, partialImages }
       const check = await siteQuota.preflight(clientIp, plan).catch((error) => error as Error)
       if (check instanceof Error) {
         console.error('站点额度预检失败', check.message)
@@ -73,11 +81,11 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
       : undefined
     return sseResponse(
       relayGeneration(
-        `${baseUrl}/images/generations`,
+        `${baseUrl}/images/${image ? 'edits' : 'generations'}`,
         {
           method: 'POST',
           headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'gpt-image-2.6-flare', prompt, n, output_format: outputFormat, stream: true, partial_images: partialImages }),
+          body: JSON.stringify({ model: 'gpt-image-2.6-flare', prompt, ...edit, n, output_format: outputFormat, stream: true, partial_images: partialImages }),
         },
         { redact: (text) => text.replaceAll(apiKey, ownKey ? '[自带 Key]' : '[站点 Key]'), outputFormat, deadline, settle },
       ),
