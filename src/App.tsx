@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { openWorkstation, type DerivationNode, type Generation, type Image, type ProjectSummary, type Workstation } from './workstation.ts'
+import { MarkupCanvas } from './MarkupCanvas.tsx'
 import { describeError, fetchSiteQuota, requestGeneration, type GenerateEvent, type SiteQuota } from './generateClient.ts'
 
 type Status = { kind: 'idle' } | { kind: 'generating' } | { kind: 'error'; message: string }
@@ -26,6 +27,9 @@ export function App() {
   const [tree, setTree] = useState<DerivationNode[]>([])
   /** 编辑的源图像；为空时从提示词直接出图。 */
   const [source, setSource] = useState<Image>()
+  /** 是否在源图像上圈画标注；markup 是导出的标注层 PNG（base64），没画时为空。 */
+  const [markupOn, setMarkupOn] = useState(false)
+  const [markup, setMarkup] = useState<string>()
   const [detailId, setDetailId] = useState<string>()
   const [prompt, setPrompt] = useState('')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
@@ -61,6 +65,11 @@ export function App() {
     if (!workstation || !projectId) return setTree([])
     workstation.readDerivationTree(projectId).then(setTree, fail('读取生成历史失败'))
   }, [workstation, projectId])
+
+  useEffect(() => {
+    setMarkupOn(false)
+    setMarkup(undefined)
+  }, [source?.id])
 
   async function reloadTree(id: string) {
     if (!workstation) return
@@ -125,7 +134,7 @@ export function App() {
     setSavedKey(undefined)
   }
 
-  async function generate(prompt: string, source?: Image) {
+  async function generate(prompt: string, source?: Image, markup?: string) {
     if ((!savedKey && siteQuota === null) || !workstation || !projectId) return
     const targetProjectId = projectId
     setStatus({ kind: 'generating' })
@@ -139,7 +148,7 @@ export function App() {
         if (e.event === 'preview') setPreview({ src: `data:image/png;base64,${e.data.b64}`, index: e.data.index + 1 })
         else if (e.event === 'done') done = e
         else if (e.event === 'error') failed = e
-      })
+      }, source && markup)
       setPreview(undefined)
       if (done?.data.images.length) {
         const images = done.data.images
@@ -150,6 +159,7 @@ export function App() {
             model: MODEL,
             params: PARAMS,
             input: source ? { kind: 'image', imageId: source.id } : { kind: 'none' },
+            ...(source && markup && { markup: { b64: markup, format: 'png' } }),
             images,
           })
         } catch (error) {
@@ -174,13 +184,13 @@ export function App() {
   }
 
   function startFrom(generation: Generation) {
-    // 生成接口目前参数固定，再生成沿用提示词和输入来源（派生仍以同一张图像为源）；提示词留在输入框里方便微调后重试
+    // 生成接口目前参数固定，再生成沿用提示词、输入来源和标注层（派生仍以同一张图像为源）；提示词留在输入框里方便微调后重试
     const input = generation.input
     const from = input.kind === 'image' ? generations.flatMap((g) => g.images).find((image) => image.id === input.imageId) : undefined
     setPrompt(generation.prompt)
     setSource(from)
     promptRef.current?.focus()
-    void generate(generation.prompt, from)
+    void generate(generation.prompt, from, from && generation.markup?.b64)
   }
 
   function editFrom(image: Image) {
@@ -286,7 +296,7 @@ export function App() {
           <p className="note">Key 只保存在这个浏览器里，生成时经本站服务器转发给 OpenAI，服务器不记录也不保存。</p>
         </section>
 
-        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(prompt, source))}>
+        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(prompt, source, markupOn ? markup : undefined))}>
           <label htmlFor="prompt">{source ? '修改提示词' : '提示词'}{project && <span className="note">（生成存入“{project.name}”）</span>}</label>
           {source && (
             <div className="row source">
@@ -294,9 +304,11 @@ export function App() {
               <span className="grow">
                 基于图像编辑：{sourceOwner ? `“${sourceOwner.prompt}”的第 ${sourceOwner.images.findIndex((image) => image.id === source.id) + 1} 张` : '已选图像'}
               </span>
+              <button type="button" className="link" aria-pressed={markupOn} onClick={() => setMarkupOn(!markupOn)}>{markupOn ? '不用标注' : '圈画标注'}</button>
               <button type="button" className="link" onClick={() => setSource(undefined)}>改为直接出图</button>
             </div>
           )}
+          {source && markupOn && <MarkupCanvas key={source.id} image={source} onChange={setMarkup} />}
           <textarea ref={promptRef} id="prompt" rows={4} maxLength={32000} placeholder={source ? '描述要怎样修改这张图像' : '描述你想要的图像'} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
           <div className="row end">
             {!project && <span className="note">先新建或选择一个项目</span>}
@@ -307,7 +319,7 @@ export function App() {
                 {siteQuota.remaining === 0 && '。额度已用完，填写自带 Key 可继续生成'}
               </span>
             )}
-            <button type="submit" disabled={(!savedKey && siteQuota === null) || !project || !prompt.trim() || generating}>{generating ? '生成中…' : source ? '编辑' : '生成'}</button>
+            <button type="submit" disabled={(!savedKey && siteQuota === null) || !project || !prompt.trim() || generating}>{generating ? '生成中…' : source ? (markupOn && markup ? '按标注编辑' : '编辑') : '生成'}</button>
           </div>
         </form>
 
@@ -358,7 +370,7 @@ export function App() {
               <dt>模型变体</dt>
               <dd>{detail.model}</dd>
               <dt>输入</dt>
-              <dd>{detail.input.kind === 'image' ? '派生：基于本项目中的一张图像编辑' : detail.input.kind === 'material' ? '素材' : '无，从提示词直接出图'}</dd>
+              <dd>{detail.input.kind === 'image' ? `派生：基于本项目中的一张图像编辑${detail.markup ? '，附圈画标注' : ''}` : detail.input.kind === 'material' ? '素材' : '无，从提示词直接出图'}</dd>
               <dt>参数</dt>
               <dd>{Object.entries(detail.params).map(([k, v]) => `${k}=${v}`).join('，')}</dd>
               <dt>时间</dt>

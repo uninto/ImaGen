@@ -38,7 +38,17 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
     if (image !== undefined && !(typeof image?.b64 === 'string' && image.b64 && EDITABLE_FORMATS.includes(image.format))) {
       return fail({ category: 'bad_request', message: '源图像须为 png、webp 或 jpeg 的 base64 数据' })
     }
-    const edit = image ? { images: [{ image_url: `data:image/${image.format};base64,${image.b64}` }] } : {}
+    // 标注引导编辑：markup 是与源图像同尺寸的透明 PNG 标注层，只作用于第一张输入图，不能与蒙版同用
+    const markup = body.markup
+    if (markup !== undefined && !(image && body.mask === undefined && typeof markup?.b64 === 'string' && markup.b64 && markup.format === 'png')) {
+      return fail({ category: 'bad_request', message: '标注层须为 PNG 的 base64 数据，且须配源图像、不能与蒙版同用' })
+    }
+    const edit = image
+      ? {
+          images: [{ image_url: `data:image/${image.format};base64,${image.b64}` }],
+          ...(markup && { markup: { image_url: `data:image/png;base64,${markup.b64}` } }),
+        }
+      : {}
     const n = body.n ?? 1
     if (!Number.isInteger(n) || n < 1 || n > 4) return fail({ category: 'bad_request', message: '张数须为 1–4' })
     const outputFormat = body.outputFormat ?? 'png'

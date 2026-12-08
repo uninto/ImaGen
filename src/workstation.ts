@@ -33,6 +33,8 @@ export interface GenerationDraft {
   model: ModelVariant
   params: Record<string, string | number>
   input: GenerationInput
+  /** 标注引导编辑时圈画在源图像上的透明 PNG 标注层。 */
+  markup?: Omit<Image, 'id'>
   images: Omit<Image, 'id'>[]
 }
 

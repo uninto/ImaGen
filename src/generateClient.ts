@@ -20,19 +20,20 @@ export async function fetchSiteQuota(): Promise<({ siteKey: true } & SiteQuota) 
   return body
 }
 
-/** 没有自带 Key 时不带 x-own-key，服务端改用站点 Key 并计入站点额度；image：编辑的源图像，给出时走编辑端点。 */
+/** 没有自带 Key 时不带 x-own-key，服务端改用站点 Key 并计入站点额度；image：编辑的源图像，给出时走编辑端点；markup：圈画在 image 上的透明 PNG 标注层（base64）。 */
 export async function requestGeneration(
   prompt: string,
   ownKey: string | undefined,
   image: { b64: string; format: string } | undefined,
   onEvent: (event: GenerateEvent) => void,
+  markup?: string,
 ): Promise<void> {
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (ownKey) headers['x-own-key'] = ownKey
   const response = await fetch('/api/generate', {
     method: 'POST',
     headers,
-    body: JSON.stringify({ prompt, image }),
+    body: JSON.stringify({ prompt, image, markup: markup && { b64: markup, format: 'png' } }),
   })
   if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
     throw new Error(`生成接口返回了意外的响应（HTTP ${response.status}）`)

@@ -14,7 +14,7 @@ Vite + React 单页应用（`src/`）+ EdgeOne Node 云函数（`cloud-functions
 
 ## 生成接口事件（SSE）
 
-`POST /api/generate` 请求体 `{ prompt, image? }`：带 `image: { b64, format }`（format 为 png、webp 或 jpeg）即为编辑，经 Images 编辑端点以该图像为输入，产生它的**派生**；不带则从提示词直接出图。依次推送：`preview`（中间预览图，可有多张）→ `done`（最终图像与 usage）或 `error`。`error.category` 为 `timeout`（临近云函数 120 秒上限时主动结束，默认 110 秒）、`upstream`（`reason` 细分：`invalid_key`、`moderation_blocked`、`insufficient_balance`、`rate_limited`、`unavailable`、`other`）等。
+`POST /api/generate` 请求体 `{ prompt, image?, markup? }`：带 `image: { b64, format }`（format 为 png、webp 或 jpeg）即为编辑，经 Images 编辑端点以该图像为输入，产生它的**派生**；不带则从提示词直接出图。`markup: { b64, format: 'png' }` 是圈画在 `image` 上的透明标注层（与源图像同尺寸），用于标注引导编辑；须配 `image`，不能与蒙版同用。依次推送：`preview`（中间预览图，可有多张）→ `done`（最终图像与 usage）或 `error`。`error.category` 为 `timeout`（临近云函数 120 秒上限时主动结束，默认 110 秒）、`upstream`（`reason` 细分：`invalid_key`、`moderation_blocked`、`insufficient_balance`、`rate_limited`、`unavailable`、`other`）等。
 
 ## 脚本
 
