@@ -22,7 +22,10 @@ export function App() {
   const [detailId, setDetailId] = useState<string>()
   const [prompt, setPrompt] = useState('')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
+  const [unsaved, setUnsaved] = useState<Image[]>([])
   const promptRef = useRef<HTMLTextAreaElement>(null)
+  const projectIdRef = useRef(projectId)
+  projectIdRef.current = projectId
 
   const fail = (message: string) => (error: unknown) =>
     setStatus({ kind: 'error', message: error instanceof Error ? `${message}：${error.message}` : message })
@@ -53,27 +56,39 @@ export function App() {
     event.preventDefault()
     const name = newProjectName.trim()
     if (!workstation || !name) return
-    const project = await workstation.createProject(name)
-    setNewProjectName('')
-    await refreshProjects()
-    setProjectId(project.id)
+    try {
+      const project = await workstation.createProject(name)
+      setNewProjectName('')
+      await refreshProjects()
+      setProjectId(project.id)
+    } catch (error) {
+      fail('新建项目失败')(error)
+    }
   }
 
   async function renameProject(event: FormEvent) {
     event.preventDefault()
     const name = renaming?.name.trim()
     if (!workstation || !renaming || !name) return
-    await workstation.renameProject(renaming.id, name)
-    setRenaming(undefined)
-    await refreshProjects()
+    try {
+      await workstation.renameProject(renaming.id, name)
+      setRenaming(undefined)
+      await refreshProjects()
+    } catch (error) {
+      fail('重命名项目失败')(error)
+    }
   }
 
   async function deleteProject(project: ProjectSummary) {
     if (!workstation || !confirm(`删除项目“${project.name}”及其全部生成？此操作无法撤销。`)) return
-    await workstation.deleteProject(project.id)
-    const list = await workstation.listProjects()
-    setProjects(list)
-    if (project.id === projectId) setProjectId(list[0]?.id)
+    try {
+      await workstation.deleteProject(project.id)
+      const list = await workstation.listProjects()
+      setProjects(list)
+      if (project.id === projectId) setProjectId(list[0]?.id)
+    } catch (error) {
+      fail('删除项目失败')(error)
+    }
   }
 
   async function saveKey(event: FormEvent) {
@@ -90,24 +105,34 @@ export function App() {
     setSavedKey(undefined)
   }
 
-  async function generate(event: FormEvent) {
-    event.preventDefault()
+  async function generate(prompt: string) {
     if (!savedKey || !workstation || !projectId) return
+    const targetProjectId = projectId
     setStatus({ kind: 'generating' })
+    setUnsaved([])
     try {
       const events = await requestGeneration(prompt, savedKey)
       const done = events.find((e) => e.event === 'done')
       const failed = events.find((e) => e.event === 'error')
       if (done?.event === 'done' && done.data.images.length) {
-        const generation = await workstation.recordGeneration(projectId, {
-          prompt,
-          model: MODEL,
-          params: PARAMS,
-          input: { kind: 'none' },
-          images: done.data.images,
-        })
-        setGenerations((list) => [...list, generation])
-        setDetailId(generation.id)
+        let generation: Generation
+        try {
+          generation = await workstation.recordGeneration(targetProjectId, {
+            prompt,
+            model: MODEL,
+            params: PARAMS,
+            input: { kind: 'none' },
+            images: done.data.images,
+          })
+        } catch (error) {
+          // 图像已经生成（可能已计费），保存失败时仍展示出来让访客下载
+          setUnsaved(done.data.images.map((image, index) => ({ ...image, id: `unsaved-${index}` })))
+          return fail('图像未能保存到本浏览器，请立即下载')(error)
+        }
+        if (targetProjectId === projectIdRef.current) {
+          setGenerations((list) => [...list, generation])
+          setDetailId(generation.id)
+        }
         await refreshProjects()
         setStatus({ kind: 'idle' })
       } else {
@@ -119,8 +144,10 @@ export function App() {
   }
 
   function startFrom(generation: Generation) {
+    // 生成接口目前参数固定，再生成只需沿用提示词；提示词留在输入框里方便微调后重试
     setPrompt(generation.prompt)
     promptRef.current?.focus()
+    void generate(generation.prompt)
   }
 
   const generating = status.kind === 'generating'
@@ -188,7 +215,7 @@ export function App() {
           <p className="note">Key 只保存在这个浏览器里，生成时经本站服务器转发给 OpenAI，服务器不记录也不保存。</p>
         </section>
 
-        <form className="compose" onSubmit={generate}>
+        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(prompt))}>
           <label htmlFor="prompt">提示词{project && <span className="note">（生成存入“{project.name}”）</span>}</label>
           <textarea ref={promptRef} id="prompt" rows={4} maxLength={32000} placeholder="描述你想要的图像" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
           <div className="row end">
@@ -200,6 +227,15 @@ export function App() {
         <div role="status" aria-live="polite" className={status.kind === 'error' ? 'error' : 'visually-hidden'}>
           {status.kind === 'error' ? status.message : generating ? '正在生成图像' : ''}
         </div>
+
+        {unsaved.map((image, index) => (
+          <figure key={image.id}>
+            <img src={imageUrl(image)} alt={`未保存的第 ${index + 1} 张图像`} />
+            <figcaption>
+              <a href={imageUrl(image)} download={`imagen-unsaved-${index + 1}.${image.format}`}>下载第 {index + 1} 张（未保存）</a>
+            </figcaption>
+          </figure>
+        ))}
 
         {project && (
           <section aria-labelledby="history-title">
@@ -225,7 +261,7 @@ export function App() {
           <section className="detail" aria-labelledby="detail-title">
             <div className="row">
               <h2 id="detail-title" className="grow">生成详情</h2>
-              <button type="button" className="secondary" onClick={() => startFrom(detail)}>以此再生成</button>
+              <button type="button" className="secondary" disabled={!savedKey || generating} onClick={() => startFrom(detail)}>以此再生成</button>
             </div>
             <dl>
               <dt>提示词</dt>

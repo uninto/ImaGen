@@ -78,6 +78,8 @@ export async function openWorkstation(): Promise<Workstation> {
     }
   }
   const db = await settle(opening)
+  // 其他标签页升级库版本时让出连接，否则对方的打开会一直挂起
+  db.onversionchange = () => db.close()
   const store = (name: string, mode: IDBTransactionMode) => db.transaction(name, mode).objectStore(name)
   const settings = (mode: IDBTransactionMode) => store(SETTINGS, mode)
   let lastCreatedAt = 0
