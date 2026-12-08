@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { openWorkstation, type Workstation } from './workstation.ts'
-import { requestGeneration } from './generateClient.ts'
+import { fetchSiteQuota, requestGeneration, type SiteQuota } from './generateClient.ts'
 
 type Status = { kind: 'idle' } | { kind: 'generating' } | { kind: 'error'; message: string }
 
@@ -11,6 +11,8 @@ export function App() {
   const [prompt, setPrompt] = useState('')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const [image, setImage] = useState<string>()
+  // undefined：查询中或查询失败；null：本站没有站点 Key
+  const [siteQuota, setSiteQuota] = useState<SiteQuota | null>()
 
   useEffect(() => {
     openWorkstation()
@@ -19,6 +21,9 @@ export function App() {
         setSavedKey(await ws.readOwnKey())
       })
       .catch(() => setStatus({ kind: 'error', message: '无法打开浏览器本地存储，自带 Key 无法保存。' }))
+    fetchSiteQuota()
+      .then((quota) => setSiteQuota(quota.siteKey ? { remaining: quota.remaining, limit: quota.limit } : null))
+      .catch((error) => console.error('站点额度查询失败', error))
   }, [])
 
   async function saveKey(event: FormEvent) {
@@ -37,12 +42,14 @@ export function App() {
 
   async function generate(event: FormEvent) {
     event.preventDefault()
-    if (!savedKey) return
+    if (!savedKey && siteQuota === null) return
     setStatus({ kind: 'generating' })
     try {
       const events = await requestGeneration(prompt, savedKey)
       const done = events.find((e) => e.event === 'done')
       const failed = events.find((e) => e.event === 'error')
+      const quota = done?.data.siteQuota ?? failed?.data.siteQuota
+      if (quota) setSiteQuota(quota)
       if (done?.event === 'done' && done.data.images[0]) {
         setImage(`data:image/png;base64,${done.data.images[0].b64}`)
         setStatus({ kind: 'idle' })
@@ -105,8 +112,14 @@ export function App() {
           onChange={(e) => setPrompt(e.target.value)}
         />
         <div className="row end">
-          {!savedKey && <span className="note">先保存自带 Key 才能生成</span>}
-          <button type="submit" disabled={!savedKey || !prompt.trim() || generating}>
+          {!savedKey && siteQuota === null && <span className="note">本站未提供站点 Key，先保存自带 Key 才能生成</span>}
+          {!savedKey && siteQuota && (
+            <span className="note">
+              使用站点 Key：今日剩余 {siteQuota.remaining} / {siteQuota.limit} 张，北京时间 0 点重置
+              {siteQuota.remaining === 0 && '。额度已用完，填写自带 Key 可继续生成'}
+            </span>
+          )}
+          <button type="submit" disabled={(!savedKey && siteQuota === null) || !prompt.trim() || generating}>
             {generating ? '生成中…' : '生成'}
           </button>
         </div>

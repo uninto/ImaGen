@@ -61,7 +61,7 @@ describe('生成接口：自带 Key 文生图', () => {
   })
 
   it.each([
-    { name: '没有自带 Key', ownKey: undefined, baseUrl: true, body: { prompt: '一只橘猫' }, category: 'missing_key' },
+    { name: '没有自带 Key 且未配置站点 Key', ownKey: undefined, baseUrl: true, body: { prompt: '一只橘猫' }, category: 'missing_key' },
     { name: '未配置反代基址', ownKey: OWN_KEY, baseUrl: false, body: { prompt: '一只橘猫' }, category: 'config' },
     { name: '提示词为空', ownKey: OWN_KEY, baseUrl: true, body: { prompt: '  ' }, category: 'bad_request' },
     { name: '提示词不是字符串', ownKey: OWN_KEY, baseUrl: true, body: { prompt: 42 }, category: 'bad_request' },

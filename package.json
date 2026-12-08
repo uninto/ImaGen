@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {
+    "@edgeone/pages-blob": "0.0.21",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

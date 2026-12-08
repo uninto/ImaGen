@@ -7,10 +7,14 @@ Vite + React 单页应用（`src/`）+ EdgeOne Node 云函数（`cloud-functions
 | 变量 | 说明 |
 |---|---|
 | `OPENAI_BASE_URL` | 自建反代基址，**含 `/v1`**，如 `https://<反代域名>/v1`。未配置时生成接口返回 `config` 错误事件，不回落到 OpenAI 官方地址 |
+| `OPENAI_SITE_KEY` | 站点 Key。访客未带自带 Key 时使用，受站点额度约束；只在云函数里读取，**不要加 `VITE_` 前缀**（否则会被打进前端）。未配置时无自带 Key 的请求返回 `missing_key` 错误事件 |
+| `SITE_DAILY_IMAGE_LIMIT` | 每个访客 IP 每天可用站点 Key 产出的图像张数，默认 `5`；一个 GIF 计 1 张，失败不计，北京时间 0 点重置。非正整数时站点 Key 请求返回 `config` 错误事件 |
+
+站点额度计数存在 EdgeOne Blob 的 `site-quota` 存储（强一致读）。访客 IP 只取平台注入的 `context.clientIp`。
 
 ## 脚本
 
-- `npm run dev`：Vite 开发服务器；`/api/generate` 由 vite.config.ts 的开发中间件交给云函数 handler，env 取自本机环境变量
+- `npm run dev`：Vite 开发服务器；`/api/generate`、`/api/quota` 由 vite.config.ts 的开发中间件交给云函数 handler，env 取自本机环境变量（Blob 未接入，站点 Key 路径会报 `quota_unavailable`）
 - `npm test`：vitest（生成接口：假上游 + 内存计数存储；工作站模块：fake-indexeddb）
 - `npm run build` / `npm run typecheck`
 
