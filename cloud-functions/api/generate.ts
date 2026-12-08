@@ -1,6 +1,6 @@
 // 生成接口 POST /api/generate：经反代基址调 OpenAI Images API，以 SSE 返回。
 import { blobCountStore } from './_blobCountStore.ts'
-import { createSiteQuota, parseDailyImageLimit, type CountStore } from './_siteQuota.ts'
+import { createSiteQuota, parseSiteQuotaConfig, type CountStore, type GenerationPlan, type Usage } from './_siteQuota.ts'
 
 interface GenerateContext {
   request: Request
@@ -36,18 +36,27 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
     const outputFormat = body.outputFormat ?? 'png'
     if (outputFormat !== 'png' && outputFormat !== 'gif') return fail({ category: 'bad_request', message: '输出格式须为 png 或 gif' })
 
+    const partialImages = 2
     // 只有不带自带 Key 的请求走站点额度；IP 只取平台注入的 clientIp，不读访客可伪造的请求头
     let siteQuota: ReturnType<typeof createSiteQuota> | undefined
+    let plan: GenerationPlan | undefined
     if (!ownKey) {
-      const dailyImageLimit = parseDailyImageLimit(env.SITE_DAILY_IMAGE_LIMIT)
-      if (!dailyImageLimit) return fail({ category: 'config', message: '服务端的每日张数上限配置无效' })
+      const config = parseSiteQuotaConfig(env)
+      if ('invalid' in config) return fail({ category: 'config', message: `服务端的站点额度配置 ${config.invalid} 无效，站点 Key 暂不可用，请填写自带 Key` })
       if (!clientIp) return fail({ category: 'config', message: '无法识别访客地址，站点 Key 暂不可用，请填写自带 Key' })
-      siteQuota = createSiteQuota({ store, now, dailyImageLimit })
+      siteQuota = createSiteQuota({ ...config, store, now })
       // 一个 GIF 是 1 张图像，最多产出 n 张
-      const check = await siteQuota.preflight(clientIp, n).catch((error) => error as Error)
+      plan = { images: n, gif: outputFormat === 'gif', prompt, partialImages }
+      const check = await siteQuota.preflight(clientIp, plan).catch((error) => error as Error)
       if (check instanceof Error) {
         console.error('站点额度预检失败', check.message)
         return fail({ category: 'quota_unavailable', message: '站点额度暂时无法核对，请稍后重试或填写自带 Key' })
+      }
+      if (!check.ok && check.category === 'budget_exceeded') {
+        return fail({
+          category: check.category,
+          message: `全站今日预算不足以支付本次请求（预估最多 $${check.maxCostUsd.toFixed(2)}）。可减少张数后重试，或填写自带 Key；北京时间 0 点重置`,
+        })
       }
       if (!check.ok) {
         return fail({ category: check.category, siteQuota: check.siteQuota, message: '今日站点额度已用完，北京时间 0 点重置；填写自带 Key 可继续使用' })
@@ -56,8 +65,8 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
 
     // 只在上游完成并返回图像后按实际张数结算；失败、超时不结算。记账失败不收回已产出的图像，但要留下记录
     const settle = siteQuota
-      ? (count: number) =>
-          siteQuota.settle(clientIp!, count).catch((error: Error) => {
+      ? (count: number, usage: Usage | undefined) =>
+          siteQuota.settle(clientIp!, plan!, count, usage).catch((error: Error) => {
             console.error('站点额度结算失败', error.message)
             return undefined
           })
@@ -68,7 +77,7 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
         {
           method: 'POST',
           headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'gpt-image-2.6-flare', prompt, n, output_format: outputFormat, stream: true, partial_images: 2 }),
+          body: JSON.stringify({ model: 'gpt-image-2.6-flare', prompt, n, output_format: outputFormat, stream: true, partial_images: partialImages }),
         },
         { redact: (text) => text.replaceAll(apiKey, ownKey ? '[自带 Key]' : '[站点 Key]'), outputFormat, deadline, settle },
       ),
@@ -82,8 +91,8 @@ interface RelayOptions {
   redact: (text: string) => string
   outputFormat: string
   deadline: number
-  /** 站点 Key 请求：完成时按图像张数结算，结果随完成事件返回 */
-  settle?: (count: number) => Promise<unknown>
+  /** 站点 Key 请求：完成时按图像张数和 usage 结算，结果随完成事件返回 */
+  settle?: (count: number, usage: Usage | undefined) => Promise<unknown>
 }
 
 function relayGeneration(url: string, init: RequestInit, { redact, outputFormat, deadline, settle }: RelayOptions): ReadableStream<Uint8Array> {
@@ -107,14 +116,15 @@ function relayGeneration(url: string, init: RequestInit, { redact, outputFormat,
           return send('error', upstreamError(upstream.status, error, redact))
         }
         const images: { b64: string; format: string }[] = []
-        let usage: unknown
+        // n>1 时每张图各有一个 completed 事件；各自的 usage 是单张还是累计未见文档，按单张累加（宁多勿少）
+        let usage: Usage | undefined
         try {
           for await (const data of upstreamEvents(upstream.body)) {
             if (data.error) return send('error', upstreamError(undefined, data.error, redact))
             if (data.type?.endsWith('.partial_image')) send('preview', { index: data.partial_image_index, b64: data.b64_json })
             else if (data.type?.endsWith('.completed')) {
               images.push({ b64: data.b64_json, format: outputFormat })
-              usage = data.usage
+              usage = addUsage(usage, data.usage)
             }
             // 其他事件类型未见文档，跳过
           }
@@ -124,7 +134,7 @@ function relayGeneration(url: string, init: RequestInit, { redact, outputFormat,
         }
         if (!images.length) return send('error', { category: 'upstream', message: '上游流已结束但没有返回图像' })
         if (!settle) return send('done', { images, usage })
-        send('done', { images, usage, siteQuota: await settle(images.length) })
+        send('done', { images, usage, siteQuota: await settle(images.length, usage) })
       }
       run()
         .catch(() => {}) // 访客已断开时 enqueue 会抛错，无处可报
@@ -162,6 +172,20 @@ function upstreamError(status: number | undefined, error: OpenAIError, redact: (
               : 'other'
   const message = redact(String(error.message ?? `上游返回 HTTP ${status}`))
   return { category: 'upstream', reason, status, code, message }
+}
+
+function addUsage(sum: Usage | undefined, next: Usage | undefined): Usage | undefined {
+  if (!sum || !next) return sum ?? next
+  const add = (a?: number, b?: number) => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0))
+  return {
+    input_tokens: add(sum.input_tokens, next.input_tokens),
+    input_tokens_details: {
+      text_tokens: add(sum.input_tokens_details?.text_tokens, next.input_tokens_details?.text_tokens),
+      image_tokens: add(sum.input_tokens_details?.image_tokens, next.input_tokens_details?.image_tokens),
+    },
+    output_tokens: add(sum.output_tokens, next.output_tokens),
+    total_tokens: add(sum.total_tokens, next.total_tokens),
+  }
 }
 
 const TIMEOUT_ERROR = { category: 'timeout', message: '生成超过时限，已中止。可降低画质或复杂度后重试' }

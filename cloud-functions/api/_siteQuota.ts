@@ -1,4 +1,4 @@
-// 站点额度：站点 Key 的每 IP 每日图像张数上限。生成接口只经 preflight / settle / remaining 使用它。
+// 站点额度：站点 Key 的每 IP 每日图像张数上限，以及全站每日花费上限。生成接口只经 preflight / settle / remaining 使用它。
 
 /** 计数存储接缝：生产为 EdgeOne Blob，测试为内存实现。 */
 export interface CountStore {
@@ -11,24 +11,97 @@ export interface SiteQuotaStatus {
   limit: number
 }
 
-export type Preflight = { ok: true } | { ok: false; category: 'quota_exhausted'; siteQuota: SiteQuotaStatus }
+/** 价格表：单价为每 1M token 的美元价；输出 token 上限只用于预检估算最大花费。 */
+export interface PriceTable {
+  inputTextPerMTok: number
+  inputImagePerMTok: number
+  outputPerMTok: number
+  maxOutputTokensPerImage: number
+  maxOutputTokensPerGif: number
+}
 
-export function createSiteQuota({ store, now, dailyImageLimit }: { store: CountStore; now: () => Date; dailyImageLimit: number }) {
+// 单价取自 OpenAI 价格页（gpt-image-2.6 两个变体同价，Images API 不适用缓存输入价）。
+// 输出 token 上限不是官方数值：官方只给交互式计算器，没有 2.6 各尺寸×画质的静态 token 表。
+// 默认值按历史高位取并留余量：gpt-image-1 high 最多 6240 token/张，gpt-image-2 high 约 $0.211/张（按 $30/M 约 7000 token）→ 取 10000。
+// GIF（默认 9 帧）的 token 量官方未给，按 9 帧 × 单张上限保守估。两项都可经 SITE_PRICE_TABLE 覆盖，应按线上实际 usage 校准。
+export const DEFAULT_PRICE_TABLE: PriceTable = {
+  inputTextPerMTok: 5,
+  inputImagePerMTok: 8,
+  outputPerMTok: 30,
+  maxOutputTokensPerImage: 10_000,
+  maxOutputTokensPerGif: 90_000,
+}
+
+/** 一次生成的预检输入：用于估算最多产出几张图像、最多花多少钱。 */
+export interface GenerationPlan {
+  images: number
+  gif: boolean
+  prompt: string
+  /** 每张中间预览图另计 100 个输出 token（OpenAI 图像生成指南） */
+  partialImages: number
+}
+
+/** 上游 completed 事件里的 usage；字段均可能缺失。 */
+export interface Usage {
+  input_tokens?: number
+  input_tokens_details?: { text_tokens?: number; image_tokens?: number }
+  output_tokens?: number
+  total_tokens?: number
+}
+
+export type Preflight =
+  | { ok: true }
+  | { ok: false; category: 'quota_exhausted'; siteQuota: SiteQuotaStatus }
+  | { ok: false; category: 'budget_exceeded'; maxCostUsd: number }
+
+export interface SiteQuotaConfig {
+  dailyImageLimit: number
+  dailyBudgetUsd: number
+  prices: PriceTable
+}
+
+export function createSiteQuota({ store, now, dailyImageLimit, dailyBudgetUsd, prices }: SiteQuotaConfig & { store: CountStore; now: () => Date }) {
   // 按北京时间（UTC+8，无夏令时）日期分键，0 点自然换键即重置
-  const keyOf = (ip: string) => `images/${new Date(now().getTime() + 8 * 3600_000).toISOString().slice(0, 10)}/${encodeURIComponent(ip)}`
-  const used = async (ip: string) => (await store.get(keyOf(ip))) ?? 0
+  const day = () => new Date(now().getTime() + 8 * 3600_000).toISOString().slice(0, 10)
+  const imagesKey = (ip: string) => `images/${day()}/${encodeURIComponent(ip)}`
+  // 全站花费按整数微美元累计（token 数 × 每 1M token 美元价 = 微美元），避免浮点累加误差
+  const spendKey = () => `spend/${day()}`
+  const used = async (ip: string) => (await store.get(imagesKey(ip))) ?? 0
   const status = (usedCount: number): SiteQuotaStatus => ({ remaining: Math.max(0, dailyImageLimit - usedCount), limit: dailyImageLimit })
 
+  /** 本次请求的最大花费（微美元）。输入文本 token 不会超过提示词的 UTF-8 字节数（BPE 每个 token 至少 1 字节）。 */
+  const maxCost = ({ images, gif, prompt, partialImages }: GenerationPlan) =>
+    Math.ceil(
+      new TextEncoder().encode(prompt).length * prices.inputTextPerMTok +
+        images * ((gif ? prices.maxOutputTokensPerGif : prices.maxOutputTokensPerImage) + partialImages * 100) * prices.outputPerMTok,
+    )
+
+  /** 实际花费（微美元）；没有可用 usage 时按预检估算的最大花费记，宁多勿少。 */
+  const actualCost = (plan: GenerationPlan, usage: Usage | undefined) => {
+    const input = usage?.input_tokens ?? 0
+    const text = usage?.input_tokens_details?.text_tokens ?? 0
+    // 缺 output_tokens 时把 total_tokens 全按输出价（最贵的一档）记
+    const output = usage?.output_tokens ?? (usage?.input_tokens === undefined ? usage?.total_tokens : undefined)
+    if (output === undefined) return maxCost(plan)
+    // 输入里非文本的部分按图像输入价记；输出 token 全按图像输出价记（官方文本输出无价）
+    return Math.ceil(text * prices.inputTextPerMTok + Math.max(0, input - text) * prices.inputImagePerMTok + output * prices.outputPerMTok)
+  }
+
   return {
-    /** 发往上游前：本次最多产出 images 张，超出今日剩余就拒绝。 */
-    async preflight(ip: string, images: number): Promise<Preflight> {
+    /** 发往上游前：张数超出该 IP 今日剩余，或最大花费超出全站今日剩余预算，就拒绝。 */
+    async preflight(ip: string, plan: GenerationPlan): Promise<Preflight> {
       const current = await used(ip)
-      return current + images <= dailyImageLimit ? { ok: true } : { ok: false, category: 'quota_exhausted', siteQuota: status(current) }
+      if (current + plan.images > dailyImageLimit) return { ok: false, category: 'quota_exhausted', siteQuota: status(current) }
+      const cost = maxCost(plan)
+      const spent = (await store.get(spendKey())) ?? 0
+      if (spent + cost > dailyBudgetUsd * 1e6) return { ok: false, category: 'budget_exceeded', maxCostUsd: cost / 1e6 }
+      return { ok: true }
     },
-    /** 成功拿到图像后按实际张数记账；失败或超时不调用。Blob 无事务，并发时接受少量超出。 */
-    async settle(ip: string, images: number): Promise<SiteQuotaStatus> {
+    /** 成功拿到图像后按实际张数和 usage 记账；失败或超时不调用。Blob 无事务，并发时接受少量超出。 */
+    async settle(ip: string, plan: GenerationPlan, images: number, usage: Usage | undefined): Promise<SiteQuotaStatus> {
       const next = (await used(ip)) + images
-      await store.set(keyOf(ip), next)
+      await store.set(imagesKey(ip), next)
+      await store.set(spendKey(), ((await store.get(spendKey())) ?? 0) + actualCost(plan, usage))
       return status(next)
     },
     async remaining(ip: string): Promise<SiteQuotaStatus> {
@@ -37,9 +110,24 @@ export function createSiteQuota({ store, now, dailyImageLimit }: { store: CountS
   }
 }
 
-/** 解析每 IP 每日张数上限的配置，缺省 5；非正整数返回 undefined。 */
-export function parseDailyImageLimit(raw: string | undefined): number | undefined {
-  if (raw === undefined || raw === '') return 5
-  const n = Number(raw)
-  return Number.isInteger(n) && n > 0 ? n : undefined
+const positive = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n > 0
+
+/** 从环境变量读站点额度配置；任一项无效返回出错的变量名。 */
+export function parseSiteQuotaConfig(env: Record<string, string | undefined>): SiteQuotaConfig | { invalid: string } {
+  const limitRaw = env.SITE_DAILY_IMAGE_LIMIT
+  const dailyImageLimit = limitRaw === undefined || limitRaw === '' ? 5 : Number(limitRaw)
+  if (!Number.isInteger(dailyImageLimit) || dailyImageLimit <= 0) return { invalid: 'SITE_DAILY_IMAGE_LIMIT' }
+  const budgetRaw = env.SITE_DAILY_BUDGET_USD
+  const dailyBudgetUsd = budgetRaw === undefined || budgetRaw === '' ? 5 : Number(budgetRaw)
+  if (!positive(dailyBudgetUsd)) return { invalid: 'SITE_DAILY_BUDGET_USD' }
+  let overrides: unknown = {}
+  try {
+    if (env.SITE_PRICE_TABLE) overrides = JSON.parse(env.SITE_PRICE_TABLE)
+  } catch {
+    return { invalid: 'SITE_PRICE_TABLE' }
+  }
+  if (typeof overrides !== 'object' || overrides === null || Array.isArray(overrides)) return { invalid: 'SITE_PRICE_TABLE' }
+  const prices = { ...DEFAULT_PRICE_TABLE, ...overrides } as PriceTable
+  if (Object.keys(prices).some((k) => !(k in DEFAULT_PRICE_TABLE)) || !Object.values(prices).every(positive)) return { invalid: 'SITE_PRICE_TABLE' }
+  return { dailyImageLimit, dailyBudgetUsd, prices }
 }
