@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { openWorkstation, type Generation, type Image, type ProjectSummary, type Workstation } from './workstation.ts'
-import { requestGeneration } from './generateClient.ts'
+import { describeError, requestGeneration, type GenerateEvent } from './generateClient.ts'
 
 type Status = { kind: 'idle' } | { kind: 'generating' } | { kind: 'error'; message: string }
 
@@ -23,6 +23,7 @@ export function App() {
   const [prompt, setPrompt] = useState('')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   const [unsaved, setUnsaved] = useState<Image[]>([])
+  const [preview, setPreview] = useState<{ src: string; index: number }>()
   const promptRef = useRef<HTMLTextAreaElement>(null)
   const projectIdRef = useRef(projectId)
   projectIdRef.current = projectId
@@ -110,11 +111,18 @@ export function App() {
     const targetProjectId = projectId
     setStatus({ kind: 'generating' })
     setUnsaved([])
+    setPreview(undefined)
     try {
-      const events = await requestGeneration(prompt, savedKey)
-      const done = events.find((e) => e.event === 'done')
-      const failed = events.find((e) => e.event === 'error')
-      if (done?.event === 'done' && done.data.images.length) {
+      let done: Extract<GenerateEvent, { event: 'done' }> | undefined
+      let failed: Extract<GenerateEvent, { event: 'error' }> | undefined
+      await requestGeneration(prompt, savedKey, (e) => {
+        if (e.event === 'preview') setPreview({ src: `data:image/png;base64,${e.data.b64}`, index: e.data.index + 1 })
+        else if (e.event === 'done') done = e
+        else if (e.event === 'error') failed = e
+      })
+      setPreview(undefined)
+      if (done?.data.images.length) {
+        const images = done.data.images
         let generation: Generation
         try {
           generation = await workstation.recordGeneration(targetProjectId, {
@@ -122,11 +130,11 @@ export function App() {
             model: MODEL,
             params: PARAMS,
             input: { kind: 'none' },
-            images: done.data.images,
+            images,
           })
         } catch (error) {
           // 图像已经生成（可能已计费），保存失败时仍展示出来让访客下载
-          setUnsaved(done.data.images.map((image, index) => ({ ...image, id: `unsaved-${index}` })))
+          setUnsaved(images.map((image, index) => ({ ...image, id: `unsaved-${index}` })))
           return fail('图像未能保存到本浏览器，请立即下载')(error)
         }
         if (targetProjectId === projectIdRef.current) {
@@ -136,9 +144,10 @@ export function App() {
         await refreshProjects()
         setStatus({ kind: 'idle' })
       } else {
-        setStatus({ kind: 'error', message: failed?.event === 'error' ? failed.data.message : '生成没有返回图像，请重试。' })
+        setStatus({ kind: 'error', message: failed ? describeError(failed.data) : '生成没有返回图像，请重试。' })
       }
     } catch (error) {
+      setPreview(undefined)
       setStatus({ kind: 'error', message: error instanceof Error ? error.message : '网络请求失败，请重试。' })
     }
   }
@@ -225,8 +234,15 @@ export function App() {
         </form>
 
         <div role="status" aria-live="polite" className={status.kind === 'error' ? 'error' : 'visually-hidden'}>
-          {status.kind === 'error' ? status.message : generating ? '正在生成图像' : ''}
+          {status.kind === 'error' ? status.message : generating ? (preview ? `已收到第 ${preview.index} 张预览` : '正在生成图像') : ''}
         </div>
+
+        {preview && (
+          <figure>
+            <img src={preview.src} alt={`生成中的预览：${prompt}`} />
+            <figcaption className="note">预览 {preview.index}，最终图像生成后会存入生成历史</figcaption>
+          </figure>
+        )}
 
         {unsaved.map((image, index) => (
           <figure key={image.id}>
