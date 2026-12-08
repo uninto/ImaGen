@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { openWorkstation, type Generation, type Image, type ProjectSummary, type Workstation } from './workstation.ts'
-import { describeError, fetchSiteQuota, requestGeneration, type GenerateEvent, type SiteQuota } from './generateClient.ts'
+import { describeError, fetchSiteQuota, requestGeneration, type GenerateEvent, type GenerateRequest, type OutputFormat, type SiteQuota } from './generateClient.ts'
 
 type Status = { kind: 'idle' } | { kind: 'generating' } | { kind: 'error'; message: string }
 
-// 生成接口目前固定这些参数（见 cloud-functions/api/generate.ts）
+// 生成接口目前固定模型和张数（见 cloud-functions/api/generate.ts）
 const MODEL = 'gpt-image-2.6-flare'
-const PARAMS = { n: 1, output_format: 'png' }
+const DEFAULT_FRAME_COUNT = 9
+
+/** 记入生成的参数：输出格式，GIF 另记帧数。 */
+const paramsOf = ({ outputFormat, frameCount }: GenerateRequest): Record<string, string | number> =>
+  outputFormat === 'gif' ? { n: 1, output_format: outputFormat, frame_count: frameCount ?? DEFAULT_FRAME_COUNT } : { n: 1, output_format: outputFormat }
 
 const imageUrl = (image: Image) => `data:image/${image.format === 'svg' ? 'svg+xml' : image.format};base64,${image.b64}`
 
@@ -21,6 +25,8 @@ export function App() {
   const [generations, setGenerations] = useState<Generation[]>([])
   const [detailId, setDetailId] = useState<string>()
   const [prompt, setPrompt] = useState('')
+  const [outputFormat, setOutputFormat] = useState<OutputFormat>('png')
+  const [frameCount, setFrameCount] = useState(DEFAULT_FRAME_COUNT)
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
   // undefined：查询中或查询失败；null：本站没有站点 Key
   const [siteQuota, setSiteQuota] = useState<SiteQuota | null>()
@@ -111,7 +117,8 @@ export function App() {
     setSavedKey(undefined)
   }
 
-  async function generate(prompt: string) {
+  async function generate(request: GenerateRequest) {
+    const { prompt } = request
     if ((!savedKey && siteQuota === null) || !workstation || !projectId) return
     const targetProjectId = projectId
     setStatus({ kind: 'generating' })
@@ -120,7 +127,7 @@ export function App() {
     try {
       let done: Extract<GenerateEvent, { event: 'done' }> | undefined
       let failed: Extract<GenerateEvent, { event: 'error' }> | undefined
-      await requestGeneration(prompt, savedKey, (e) => {
+      await requestGeneration(request, savedKey, (e) => {
         if ((e.event === 'done' || e.event === 'error') && e.data.siteQuota) setSiteQuota(e.data.siteQuota)
         if (e.event === 'preview') setPreview({ src: `data:image/png;base64,${e.data.b64}`, index: e.data.index + 1 })
         else if (e.event === 'done') done = e
@@ -134,7 +141,7 @@ export function App() {
           generation = await workstation.recordGeneration(targetProjectId, {
             prompt,
             model: MODEL,
-            params: PARAMS,
+            params: paramsOf(request),
             input: { kind: 'none' },
             images,
           })
@@ -159,11 +166,18 @@ export function App() {
   }
 
   function startFrom(generation: Generation) {
-    // 生成接口目前参数固定，再生成只需沿用提示词；提示词留在输入框里方便微调后重试
+    // 沿用提示词和输出格式（含 GIF 帧数），并留在表单里方便微调后重试；早期记录没有 output_format，按 PNG 处理
+    const { output_format, frame_count } = generation.params
+    const format: OutputFormat = output_format === 'svg' || output_format === 'gif' ? output_format : 'png'
+    const frames = typeof frame_count === 'number' ? frame_count : DEFAULT_FRAME_COUNT
     setPrompt(generation.prompt)
+    setOutputFormat(format)
+    setFrameCount(frames)
     promptRef.current?.focus()
-    void generate(generation.prompt)
+    void generate(format === 'gif' ? { prompt: generation.prompt, outputFormat: format, frameCount: frames } : { prompt: generation.prompt, outputFormat: format })
   }
+
+  const composeRequest = (): GenerateRequest => (outputFormat === 'gif' ? { prompt, outputFormat, frameCount } : { prompt, outputFormat })
 
   const generating = status.kind === 'generating'
   const project = projects.find((p) => p.id === projectId)
@@ -230,9 +244,24 @@ export function App() {
           <p className="note">Key 只保存在这个浏览器里，生成时经本站服务器转发给 OpenAI，服务器不记录也不保存。</p>
         </section>
 
-        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(prompt))}>
+        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(composeRequest()))}>
           <label htmlFor="prompt">提示词{project && <span className="note">（生成存入“{project.name}”）</span>}</label>
           <textarea ref={promptRef} id="prompt" rows={4} maxLength={32000} placeholder="描述你想要的图像" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+          <div className="row options">
+            <label htmlFor="output-format">输出格式</label>
+            <select id="output-format" value={outputFormat} onChange={(e) => setOutputFormat(e.target.value as OutputFormat)}>
+              <option value="png">PNG</option>
+              <option value="svg">SVG（矢量）</option>
+              <option value="gif">GIF（动图）</option>
+            </select>
+            {outputFormat === 'gif' && (
+              <>
+                <label htmlFor="frame-count">帧数</label>
+                <input id="frame-count" type="number" min={2} max={16} step={1} required value={frameCount} onChange={(e) => setFrameCount(e.target.valueAsNumber)} />
+              </>
+            )}
+            {outputFormat !== 'png' && <span className="note">{outputFormat === 'gif' ? '2–16 帧；' : ''}不显示中间预览，完成后直接出图</span>}
+          </div>
           <div className="row end">
             {!project && <span className="note">先新建或选择一个项目</span>}
             {project && !savedKey && siteQuota === null && <span className="note">本站未提供站点 Key，先保存自带 Key 才能生成</span>}

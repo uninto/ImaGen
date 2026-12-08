@@ -12,6 +12,15 @@ export type GenerateEvent =
   | { event: 'done'; data: { images: { b64: string; format: string }[]; usage?: unknown; siteQuota?: SiteQuota } }
   | { event: 'error'; data: GenerateError & { siteQuota?: SiteQuota } }
 
+export type OutputFormat = 'png' | 'svg' | 'gif'
+
+/** 生成接口请求体：SVG 只能 1 张；frameCount 仅 GIF 使用，2–16，缺省 9。 */
+export interface GenerateRequest {
+  prompt: string
+  outputFormat: OutputFormat
+  frameCount?: number
+}
+
 /** 今日站点额度；站点未提供站点 Key 时 siteKey 为 false。 */
 export async function fetchSiteQuota(): Promise<({ siteKey: true } & SiteQuota) | { siteKey: false }> {
   const response = await fetch('/api/quota')
@@ -21,13 +30,13 @@ export async function fetchSiteQuota(): Promise<({ siteKey: true } & SiteQuota) 
 }
 
 /** 没有自带 Key 时不带 x-own-key，服务端改用站点 Key 并计入站点额度。 */
-export async function requestGeneration(prompt: string, ownKey: string | undefined, onEvent: (event: GenerateEvent) => void): Promise<void> {
+export async function requestGeneration(request: GenerateRequest, ownKey: string | undefined, onEvent: (event: GenerateEvent) => void): Promise<void> {
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (ownKey) headers['x-own-key'] = ownKey
   const response = await fetch('/api/generate', {
     method: 'POST',
     headers,
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify(request),
   })
   if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
     throw new Error(`生成接口返回了意外的响应（HTTP ${response.status}）`)

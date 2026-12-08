@@ -19,7 +19,12 @@ const completedFrames = (n = 1) =>
   Array.from({ length: n }, () => ({ event: 'image_generation.completed', data: { type: 'image_generation.completed', b64_json: IMG, usage: { total_tokens: 1 } } }))
 
 async function okUpstream() {
-  upstream = await startFakeUpstream((req) => ({ status: 200 as const, sse: completedFrames(req.body?.n) }))
+  // 上游的 GIF、SVG 不支持流式，一次性返回 JSON
+  upstream = await startFakeUpstream((req) =>
+    req.body?.stream
+      ? { status: 200 as const, sse: completedFrames(req.body?.n) }
+      : { status: 200, body: { data: Array.from({ length: req.body?.n ?? 1 }, () => ({ b64_json: IMG })), usage: { total_tokens: 1 } } },
+  )
   return upstream
 }
 

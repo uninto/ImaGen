@@ -187,3 +187,75 @@ describe('生成接口：自带 Key 文生图', () => {
     expect(logs()).not.toContain(OWN_KEY)
   })
 })
+
+describe('生成接口：SVG 与 GIF 输出', () => {
+  const GIF_B64 = 'R0lGODlhAQABAAAAACw='
+  const SVG_B64 = btoa('<svg xmlns="http://www.w3.org/2000/svg"/>')
+
+  it('GIF 不走流式：按帧数请求上游，直接推送带 GIF 图像的完成事件', async () => {
+    upstream = await startFakeUpstream(() => ({ status: 200, body: { output_format: 'gif', data: [{ b64_json: GIF_B64 }, { b64_json: GIF_B64 }], usage: USAGE } }))
+
+    const { events } = await callGenerate({ env: { OPENAI_BASE_URL: upstream.baseUrl }, ownKey: OWN_KEY, body: { prompt: '跳舞的猫', n: 2, outputFormat: 'gif', frameCount: 12 } })
+
+    expect(upstream.requests[0].body).toEqual({ model: 'gpt-image-2.6-flare', prompt: '跳舞的猫', n: 2, output_format: 'gif', frame_count: 12 })
+    expect(events).toEqual([{ event: 'done', data: { images: [{ b64: GIF_B64, format: 'gif' }, { b64: GIF_B64, format: 'gif' }], usage: USAGE } }])
+  })
+
+  it('GIF 不指定帧数时默认 9 帧', async () => {
+    upstream = await startFakeUpstream(() => ({ status: 200, body: { data: [{ b64_json: GIF_B64 }] } }))
+
+    await callGenerate({ env: { OPENAI_BASE_URL: upstream.baseUrl }, ownKey: OWN_KEY, body: { prompt: '跳舞的猫', outputFormat: 'gif' } })
+
+    expect(upstream.requests[0].body).toMatchObject({ output_format: 'gif', frame_count: 9 })
+  })
+
+  it.each([1, 17, 2.5, '9'])('GIF 帧数为 %s 时不调用上游，推送 bad_request 错误事件', async (frameCount) => {
+    upstream = await startFakeUpstream(() => ({ status: 200, body: { data: [{ b64_json: GIF_B64 }] } }))
+
+    const { events } = await callGenerate({ env: { OPENAI_BASE_URL: upstream.baseUrl }, ownKey: OWN_KEY, body: { prompt: '跳舞的猫', outputFormat: 'gif', frameCount } })
+
+    expect(events).toEqual([{ event: 'error', data: expect.objectContaining({ category: 'bad_request', message: expect.any(String) }) }])
+    expect(upstream.requests).toHaveLength(0)
+  })
+
+  it('SVG 不走流式：请求上游出 1 张 SVG，完成事件带 SVG 图像、usage 和 svg_usage', async () => {
+    const SVG_USAGE = { input_tokens: 10, model: 'svg-author', output_tokens: 200, reasoning_tokens: 0, total_tokens: 210 }
+    upstream = await startFakeUpstream(() => ({ status: 200, body: { output_format: 'svg', data: [{ b64_json: SVG_B64 }], usage: USAGE, svg_usage: SVG_USAGE } }))
+
+    const { events } = await callGenerate({ env: { OPENAI_BASE_URL: upstream.baseUrl }, ownKey: OWN_KEY, body: { prompt: '极简猫头标志', outputFormat: 'svg' } })
+
+    expect(upstream.requests[0].body).toEqual({ model: 'gpt-image-2.6-flare', prompt: '极简猫头标志', n: 1, output_format: 'svg' })
+    expect(events).toEqual([{ event: 'done', data: { images: [{ b64: SVG_B64, format: 'svg' }], usage: USAGE, svgUsage: SVG_USAGE } }])
+  })
+
+  it('SVG 一次要多张时不调用上游，推送 bad_request 错误事件', async () => {
+    upstream = await startFakeUpstream(() => ({ status: 200, body: { data: [{ b64_json: SVG_B64 }] } }))
+
+    const { events } = await callGenerate({ env: { OPENAI_BASE_URL: upstream.baseUrl }, ownKey: OWN_KEY, body: { prompt: '极简猫头标志', n: 2, outputFormat: 'svg' } })
+
+    expect(events).toEqual([{ event: 'error', data: expect.objectContaining({ category: 'bad_request', message: expect.any(String) }) }])
+    expect(upstream.requests).toHaveLength(0)
+  })
+
+  it('不支持的输出格式不调用上游，推送 bad_request 错误事件', async () => {
+    upstream = await startFakeUpstream(() => ({ status: 200, body: { data: [{ b64_json: GIF_B64 }] } }))
+
+    const { events } = await callGenerate({ env: { OPENAI_BASE_URL: upstream.baseUrl }, ownKey: OWN_KEY, body: { prompt: '猫', outputFormat: 'webp' } })
+
+    expect(events).toEqual([{ event: 'error', data: expect.objectContaining({ category: 'bad_request' }) }])
+    expect(upstream.requests).toHaveLength(0)
+  })
+
+  it('GIF 上游迟迟不应答时，临近时限推送超时错误事件，站点额度不扣', async () => {
+    upstream = await startFakeUpstream(() => ({ status: 200, body: { data: [{ b64_json: GIF_B64 }] }, hold: new Promise<void>(() => {}) }))
+    const env = { OPENAI_BASE_URL: upstream.baseUrl, OPENAI_SITE_KEY: 'sk-site-test' }
+
+    const first = await callGenerate({ env, body: { prompt: '跳舞的猫', outputFormat: 'gif' }, timeoutMs: 200 })
+    expect(first.events).toEqual([{ event: 'error', data: { category: 'timeout', message: expect.any(String) } }])
+
+    await upstream.close()
+    upstream = await startFakeUpstream(() => ({ status: 200, body: { data: [{ b64_json: GIF_B64 }] } }))
+    const second = await callGenerate({ env: { ...env, OPENAI_BASE_URL: upstream.baseUrl }, store: first.store, body: { prompt: '跳舞的猫', outputFormat: 'gif' } })
+    expect(second.events[0]).toMatchObject({ event: 'done', data: { siteQuota: { remaining: 4, limit: 5 } } })
+  })
+})

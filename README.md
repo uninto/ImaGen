@@ -14,7 +14,7 @@ Vite + React 单页应用（`src/`）+ EdgeOne Node 云函数（`cloud-functions
 
 ## 生成接口事件（SSE）
 
-`POST /api/generate` 依次推送：`preview`（中间预览图，可有多张）→ `done`（最终图像与 usage）或 `error`。`error.category` 为 `timeout`（临近云函数 120 秒上限时主动结束，默认 110 秒）、`upstream`（`reason` 细分：`invalid_key`、`moderation_blocked`、`insufficient_balance`、`rate_limited`、`unavailable`、`other`）等。
+`POST /api/generate` 请求体：`prompt`、`n`（1–4）、`outputFormat`（`png` 缺省、`svg`、`gif`）、`frameCount`（仅 GIF，2–16，缺省 9）；SVG 只能 `n=1`。依次推送：`preview`（中间预览图，可有多张）→ `done`（最终图像与 usage；SVG 另带 `svgUsage`）或 `error`。SVG 和 GIF 上游不支持流式，没有 `preview`，直接推送 `done` 或 `error`。`error.category` 为 `timeout`（临近云函数 120 秒上限时主动结束，默认 110 秒）、`upstream`（`reason` 细分：`invalid_key`、`moderation_blocked`、`insufficient_balance`、`rate_limited`、`unavailable`、`other`）等。
 
 ## 脚本
 

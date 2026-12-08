@@ -34,7 +34,17 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
     const n = body.n ?? 1
     if (!Number.isInteger(n) || n < 1 || n > 4) return fail({ category: 'bad_request', message: '张数须为 1–4' })
     const outputFormat = body.outputFormat ?? 'png'
-    if (outputFormat !== 'png' && outputFormat !== 'gif') return fail({ category: 'bad_request', message: '输出格式须为 png 或 gif' })
+    if (!['png', 'gif', 'svg'].includes(outputFormat)) return fail({ category: 'bad_request', message: '输出格式须为 png、svg 或 gif' })
+    if (outputFormat === 'svg' && n !== 1) return fail({ category: 'bad_request', message: 'SVG 一次只能出 1 张' })
+    const frameCount = body.frameCount ?? 9
+    if (outputFormat === 'gif' && (!Number.isInteger(frameCount) || frameCount < 2 || frameCount > 16)) {
+      return fail({ category: 'bad_request', message: 'GIF 帧数须为 2–16' })
+    }
+    // 上游的 GIF、SVG 不支持流式和预览图，只有 PNG 流式返回
+    const stream = outputFormat === 'png'
+    const upstreamBody = stream
+      ? { model: 'gpt-image-2.6-flare', prompt, n, output_format: outputFormat, stream: true, partial_images: 2 }
+      : { model: 'gpt-image-2.6-flare', prompt, n, output_format: outputFormat, ...(outputFormat === 'gif' && { frame_count: frameCount }) }
 
     // 只有不带自带 Key 的请求走站点额度；IP 只取平台注入的 clientIp，不读访客可伪造的请求头
     let siteQuota: ReturnType<typeof createSiteQuota> | undefined
@@ -68,9 +78,9 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
         {
           method: 'POST',
           headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'gpt-image-2.6-flare', prompt, n, output_format: outputFormat, stream: true, partial_images: 2 }),
+          body: JSON.stringify(upstreamBody),
         },
-        { redact: (text) => text.replaceAll(apiKey, ownKey ? '[自带 Key]' : '[站点 Key]'), outputFormat, deadline, settle },
+        { redact: (text) => text.replaceAll(apiKey, ownKey ? '[自带 Key]' : '[站点 Key]'), outputFormat, stream, deadline, settle },
       ),
     )
   }
@@ -81,12 +91,14 @@ interface RelayOptions {
   /** 抹掉上游错误信息里回显的 Key */
   redact: (text: string) => string
   outputFormat: string
+  /** false 时上游一次性返回 JSON（data[].b64_json），没有预览事件 */
+  stream: boolean
   deadline: number
   /** 站点 Key 请求：完成时按图像张数结算，结果随完成事件返回 */
   settle?: (count: number) => Promise<unknown>
 }
 
-function relayGeneration(url: string, init: RequestInit, { redact, outputFormat, deadline, settle }: RelayOptions): ReadableStream<Uint8Array> {
+function relayGeneration(url: string, init: RequestInit, { redact, outputFormat, stream, deadline, settle }: RelayOptions): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder()
   const abort = new AbortController()
   return new ReadableStream({
@@ -108,8 +120,14 @@ function relayGeneration(url: string, init: RequestInit, { redact, outputFormat,
         }
         const images: { b64: string; format: string }[] = []
         let usage: unknown
+        let svgUsage: unknown
         try {
-          for await (const data of upstreamEvents(upstream.body)) {
+          if (!stream) {
+            const result = await upstream.json()
+            for (const item of result?.data ?? []) if (item?.b64_json) images.push({ b64: item.b64_json, format: outputFormat })
+            usage = result?.usage
+            svgUsage = result?.svg_usage // SVG 作者模型另计的用量
+          } else for await (const data of upstreamEvents(upstream.body)) {
             if (data.error) return send('error', upstreamError(undefined, data.error, redact))
             if (data.type?.endsWith('.partial_image')) send('preview', { index: data.partial_image_index, b64: data.b64_json })
             else if (data.type?.endsWith('.completed')) {
@@ -120,11 +138,12 @@ function relayGeneration(url: string, init: RequestInit, { redact, outputFormat,
           }
         } catch {
           if (abort.signal.aborted) return send('error', TIMEOUT_ERROR)
-          return send('error', { category: 'upstream', message: '上游流意外中断' })
+          return send('error', { category: 'upstream', message: '上游应答意外中断' })
         }
-        if (!images.length) return send('error', { category: 'upstream', message: '上游流已结束但没有返回图像' })
-        if (!settle) return send('done', { images, usage })
-        send('done', { images, usage, siteQuota: await settle(images.length) })
+        if (!images.length) return send('error', { category: 'upstream', message: '上游应答已结束但没有返回图像' })
+        const done = svgUsage ? { images, usage, svgUsage } : { images, usage }
+        if (!settle) return send('done', done)
+        send('done', { ...done, siteQuota: await settle(images.length) })
       }
       run()
         .catch(() => {}) // 访客已断开时 enqueue 会抛错，无处可报

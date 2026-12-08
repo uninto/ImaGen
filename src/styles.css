@@ -284,6 +284,34 @@ textarea {
   resize: vertical;
 }
 
+select {
+  font: inherit;
+  color: inherit;
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.5rem 0.75rem;
+}
+
+.row.options {
+  flex-wrap: wrap;
+  gap: 0.5rem 0.75rem;
+}
+
+.compose .options label {
+  font-weight: 400;
+  font-size: 0.875rem;
+}
+
+.options input[type='number'] {
+  flex: none;
+  width: 5rem;
+}
+
+.options .note {
+  margin: 0;
+}
+
 button {
   font: inherit;
   font-weight: 600;
