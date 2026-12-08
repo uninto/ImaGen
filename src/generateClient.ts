@@ -1,4 +1,6 @@
-// 调用生成接口并解析 SSE 帧。
+// 调用生成接口，边读 SSE 流边拆帧，逐个回调事件。
+
+export type GenerateError = { category: string; reason?: string; message: string }
 
 export interface SiteQuota {
   remaining: number
@@ -6,8 +8,9 @@ export interface SiteQuota {
 }
 
 export type GenerateEvent =
+  | { event: 'preview'; data: { index: number; b64: string } }
   | { event: 'done'; data: { images: { b64: string; format: string }[]; usage?: unknown; siteQuota?: SiteQuota } }
-  | { event: 'error'; data: { category: string; message: string; siteQuota?: SiteQuota } }
+  | { event: 'error'; data: GenerateError & { siteQuota?: SiteQuota } }
 
 /** 今日站点额度；站点未提供站点 Key 时 siteKey 为 false。 */
 export async function fetchSiteQuota(): Promise<({ siteKey: true } & SiteQuota) | { siteKey: false }> {
@@ -18,7 +21,7 @@ export async function fetchSiteQuota(): Promise<({ siteKey: true } & SiteQuota) 
 }
 
 /** 没有自带 Key 时不带 x-own-key，服务端改用站点 Key 并计入站点额度。 */
-export async function requestGeneration(prompt: string, ownKey?: string): Promise<GenerateEvent[]> {
+export async function requestGeneration(prompt: string, ownKey: string | undefined, onEvent: (event: GenerateEvent) => void): Promise<void> {
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (ownKey) headers['x-own-key'] = ownKey
   const response = await fetch('/api/generate', {
@@ -26,16 +29,35 @@ export async function requestGeneration(prompt: string, ownKey?: string): Promis
     headers,
     body: JSON.stringify({ prompt }),
   })
-  if (!response.headers.get('content-type')?.startsWith('text/event-stream')) {
+  if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
     throw new Error(`生成接口返回了意外的响应（HTTP ${response.status}）`)
   }
-  // shortcut: 读完整个响应再拆帧；接入中间预览事件时改为边读边拆
-  const text = await response.text()
-  return text
-    .split('\n\n')
-    .filter((frame) => frame.trim())
-    .map((frame) => ({
-      event: /^event: (.*)$/m.exec(frame)?.[1],
-      data: JSON.parse(/^data: (.*)$/m.exec(frame)?.[1] ?? 'null'),
-    })) as GenerateEvent[]
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return
+    buffer += value
+    let end: number
+    while ((end = buffer.indexOf('\n\n')) >= 0) {
+      const frame = buffer.slice(0, end)
+      buffer = buffer.slice(end + 2)
+      onEvent({ event: /^event: (.*)$/m.exec(frame)?.[1], data: JSON.parse(/^data: (.*)$/m.exec(frame)?.[1] ?? 'null') } as GenerateEvent)
+    }
+  }
+}
+
+const UPSTREAM_HINTS: Record<string, string> = {
+  invalid_key: 'OpenAI 拒绝了这个 Key：Key 无效或已被撤销。请检查后重新保存。',
+  moderation_blocked: '提示词或生成结果未通过 OpenAI 的内容审核，请修改提示词后重试。',
+  insufficient_balance: 'OpenAI 账户余额不足或已达花费上限，请到 OpenAI 后台充值或调整上限。',
+  rate_limited: '请求过于频繁，被 OpenAI 限流，请稍等片刻再试。',
+  unavailable: 'OpenAI 暂时不可用，请稍后重试。',
+}
+
+/** 把错误事件转成给访客看的提示：超时和已分类的上游错误用固定文案，其余用服务端给的说明。 */
+export function describeError(error: GenerateError): string {
+  if (error.category === 'timeout') return `生成超时：${error.message}`
+  if (error.category === 'upstream') return UPSTREAM_HINTS[error.reason ?? ''] ?? `OpenAI 返回错误：${error.message}`
+  return error.message
 }

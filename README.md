@@ -12,6 +12,10 @@ Vite + React 单页应用（`src/`）+ EdgeOne Node 云函数（`cloud-functions
 
 站点额度计数存在 EdgeOne Blob 的 `site-quota` 存储（强一致读）。访客 IP 只取平台注入的 `context.clientIp`。
 
+## 生成接口事件（SSE）
+
+`POST /api/generate` 依次推送：`preview`（中间预览图，可有多张）→ `done`（最终图像与 usage）或 `error`。`error.category` 为 `timeout`（临近云函数 120 秒上限时主动结束，默认 110 秒）、`upstream`（`reason` 细分：`invalid_key`、`moderation_blocked`、`insufficient_balance`、`rate_limited`、`unavailable`、`other`）等。
+
 ## 脚本
 
 - `npm run dev`：Vite 开发服务器；`/api/generate`、`/api/quota` 由 vite.config.ts 的开发中间件交给云函数 handler，env 取自本机环境变量（Blob 未接入，站点 Key 路径会报 `quota_unavailable`）

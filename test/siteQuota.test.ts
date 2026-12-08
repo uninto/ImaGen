@@ -14,12 +14,12 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-/** 假上游：按请求的张数返回图像。 */
+/** 假上游流式应答：按请求的张数推送完成事件。 */
+const completedFrames = (n = 1) =>
+  Array.from({ length: n }, () => ({ event: 'image_generation.completed', data: { type: 'image_generation.completed', b64_json: IMG, usage: { total_tokens: 1 } } }))
+
 async function okUpstream() {
-  upstream = await startFakeUpstream((req) => ({
-    status: 200,
-    body: { data: Array.from({ length: req.body?.n ?? 1 }, () => ({ b64_json: IMG })), usage: { total_tokens: 1 } },
-  }))
+  upstream = await startFakeUpstream((req) => ({ status: 200 as const, sse: completedFrames(req.body?.n) }))
   return upstream
 }
 
@@ -87,6 +87,20 @@ describe('生成接口：站点 Key', () => {
     expect(unreachable.events[0]).toMatchObject({ event: 'error', data: { category: 'upstream' } })
 
     await okUpstream()
+    const ok = await callGenerate({ env: env(), store, body: { prompt: '猫', n: 4 } })
+    expect(ok.events[0]).toMatchObject({ event: 'done', data: { siteQuota: { remaining: 1, limit: 5 } } })
+  })
+
+  it('上游超时时不扣额度', async () => {
+    let calls = 0
+    // 第一次请求卡住不结束，之后正常出图
+    upstream = await startFakeUpstream((req) =>
+      calls++ === 0 ? { status: 200 as const, sse: [], hold: new Promise<void>(() => {}) } : { status: 200 as const, sse: completedFrames(req.body?.n) },
+    )
+    const store = memoryStore()
+    const timedOut = await callGenerate({ env: env(), store, timeoutMs: 200, body: { prompt: '猫', n: 4 } })
+    expect(timedOut.events).toEqual([{ event: 'error', data: expect.objectContaining({ category: 'timeout' }) }])
+
     const ok = await callGenerate({ env: env(), store, body: { prompt: '猫', n: 4 } })
     expect(ok.events[0]).toMatchObject({ event: 'done', data: { siteQuota: { remaining: 1, limit: 5 } } })
   })
