@@ -1,0 +1,560 @@
+:root {
+  --ink: #1d1f22;
+  --muted: #5b6068;
+  --line: #d7d9dd;
+  --paper: #f7f7f5;
+  --field: #ffffff;
+  --accent: #2b5fd9;
+  --accent-ink: #ffffff;
+  --danger: #a32020;
+  color-scheme: light;
+  font-family: system-ui, -apple-system, 'PingFang SC', 'Noto Sans SC', sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+  line-height: 1.55;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+body {
+  margin: 0;
+}
+
+.layout {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 3rem 1.25rem 4rem;
+  display: grid;
+  gap: 2rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (min-width: 56rem) {
+  .layout {
+    grid-template-columns: 17rem minmax(0, 1fr);
+    column-gap: 3rem;
+  }
+  .masthead {
+    grid-column: 1 / -1;
+  }
+  .projects {
+    align-self: start;
+    position: sticky;
+    top: 1.5rem;
+  }
+}
+
+main {
+  display: grid;
+  gap: 2rem;
+  align-content: start;
+  max-width: 44rem;
+}
+
+.notice {
+  margin: 0.75rem 0 0;
+  max-width: 65ch;
+  font-size: 0.875rem;
+  color: var(--ink);
+  background: color-mix(in srgb, var(--accent) 7%, var(--field));
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+  border-radius: 6px;
+  padding: 0.625rem 0.875rem;
+}
+
+.projects {
+  display: grid;
+  gap: 0.75rem;
+  align-content: start;
+}
+
+.projects h2 {
+  margin: 0;
+}
+
+.project-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.25rem;
+}
+
+.project-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.375rem;
+  border-radius: 6px;
+}
+
+.project-list li.current {
+  background: color-mix(in srgb, var(--accent) 9%, var(--field));
+}
+
+.thumb {
+  flex: none;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 4px;
+  object-fit: cover;
+  background: var(--line);
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+button.project-name {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font-weight: 600;
+  padding: 0.25rem 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.link {
+  flex: none;
+  padding: 0.25rem;
+  border: 0;
+  background: none;
+  font-weight: 400;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+button.link.danger {
+  color: var(--danger);
+}
+
+button.project-name:hover:not(:disabled),
+button.link:hover:not(:disabled) {
+  background: none;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.tree {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+/* 派生缩进在源生成之下，左侧引导线标出同一棵子树 */
+.tree .tree {
+  margin: 0.5rem 0 0 1.5rem;
+  padding-left: 0.875rem;
+  border-left: 1px solid var(--line);
+}
+
+button.history-item {
+  display: grid;
+  grid-template-columns: 3.5rem minmax(0, 1fr);
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  max-width: 28rem;
+  padding: 0.375rem;
+  text-align: left;
+  font-weight: 400;
+  font-size: 0.8125rem;
+  color: var(--ink);
+  background: var(--field);
+  border: 1px solid var(--line);
+}
+
+button.history-item:hover:not(:disabled) {
+  background: var(--field);
+  color: var(--ink);
+  border-color: var(--accent);
+}
+
+button.history-item[aria-pressed='true'] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.history-item img {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
+.history-prompt {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.params {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+  gap: 0.5rem 0.75rem;
+}
+
+.compose .params label {
+  display: grid;
+  gap: 0.25rem;
+  font-weight: 400;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+select {
+  font: inherit;
+  font-size: 0.875rem;
+  color: var(--ink);
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.375rem 0.5rem;
+}
+
+.candidates {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+button.candidate {
+  padding: 0.25rem;
+  background: var(--field);
+  border: 1px solid var(--line);
+}
+
+button.candidate:hover:not(:disabled) {
+  background: var(--field);
+  border-color: var(--accent);
+}
+
+button.candidate[aria-pressed='true'] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.candidate img {
+  display: block;
+  width: 4.5rem;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
+.detail {
+  display: grid;
+  gap: 1rem;
+}
+
+.detail h2 {
+  margin: 0;
+}
+
+.detail dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.375rem 1rem;
+  font-size: 0.875rem;
+}
+
+.detail dt {
+  color: var(--muted);
+}
+
+.detail dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+figcaption {
+  margin-top: 0.5rem;
+  font-size: 0.875rem;
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+/* 文件选择：隐藏原生控件，用外层 label 呈现为按钮或文字链接 */
+label.file-button {
+  flex: none;
+  cursor: pointer;
+  font-weight: 600;
+  border-radius: 6px;
+  padding: 0.5rem 1.25rem;
+  border: 1px solid var(--accent);
+  background: var(--field);
+  color: var(--accent);
+}
+
+label.file-button.link {
+  padding: 0.25rem;
+  border: 0;
+  background: none;
+  font-weight: 400;
+  font-size: 0.8125rem;
+}
+
+label.file-button:hover:not(:has(:disabled)) {
+  background: color-mix(in srgb, var(--accent) 88%, black);
+  color: var(--accent-ink);
+}
+
+label.file-button.link:hover:not(:has(:disabled)) {
+  background: none;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+label.file-button:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+label.file-button:has(:disabled) {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.material-list {
+  list-style: none;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+button.material {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.375rem 0.75rem 0.375rem 0.375rem;
+  font-weight: 400;
+  font-size: 0.8125rem;
+  color: var(--ink);
+  background: var(--field);
+  border: 1px solid var(--line);
+}
+
+button.material:hover:not(:disabled) {
+  background: var(--field);
+  color: var(--ink);
+  border-color: var(--accent);
+}
+
+button.material[aria-pressed='true'] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.markup {
+  display: grid;
+  gap: 0.5rem;
+}
+
+/* 画布叠在图像上，按图像原始尺寸绘制、随显示尺寸缩放 */
+.markup-stage {
+  position: relative;
+  justify-self: start;
+  max-width: 100%;
+}
+
+.markup-stage img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.markup-stage canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+button.link[aria-pressed='true'] {
+  color: var(--accent);
+}
+
+.source {
+  font-size: 0.875rem;
+  padding: 0.375rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--field);
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 0.2em;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.75rem;
+  letter-spacing: -0.02em;
+}
+
+h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+}
+
+.lede,
+.note {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.row {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+.row.end {
+  justify-content: flex-end;
+}
+
+.key-state {
+  margin: 0;
+  flex: 1;
+}
+
+.compose {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.compose label {
+  font-weight: 600;
+}
+
+input,
+textarea {
+  flex: 1;
+  font: inherit;
+  color: inherit;
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.5rem 0.75rem;
+}
+
+textarea {
+  resize: vertical;
+}
+
+select {
+  font: inherit;
+  color: inherit;
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.5rem 0.75rem;
+}
+
+.row.options {
+  flex-wrap: wrap;
+  gap: 0.5rem 0.75rem;
+}
+
+.compose .options label {
+  font-weight: 400;
+  font-size: 0.875rem;
+}
+
+.options input[type='number'] {
+  flex: none;
+  width: 5rem;
+}
+
+.options .note {
+  margin: 0;
+}
+
+button {
+  font: inherit;
+  font-weight: 600;
+  border-radius: 6px;
+  padding: 0.5rem 1.25rem;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+  cursor: pointer;
+}
+
+button.secondary {
+  background: var(--field);
+  color: var(--accent);
+}
+
+button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, black);
+  color: var(--accent-ink);
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.error {
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  background: color-mix(in srgb, var(--danger) 6%, var(--field));
+  border-radius: 6px;
+  padding: 0.75rem 1rem;
+}
+
+figure {
+  margin: 0;
+}
+
+figure img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
