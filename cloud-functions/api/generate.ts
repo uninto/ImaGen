@@ -1,6 +1,6 @@
 // 生成接口 POST /api/generate：经反代基址调 OpenAI Images API，以 SSE 返回。
 import { blobCountStore } from './_blobCountStore.ts'
-import { createSiteQuota, parseDailyImageLimit, type CountStore } from './_siteQuota.ts'
+import { createSiteQuota, parseSiteQuotaConfig, type CountStore, type GenerationPlan, type Usage } from './_siteQuota.ts'
 
 interface GenerateContext {
   request: Request
@@ -17,6 +17,8 @@ function sseResponse(frames: string | ReadableStream<Uint8Array>) {
 /** 云函数单次最长 120 秒（edgeone.json maxDuration）；留出余量推送超时事件并收尾。 */
 export const GENERATE_TIMEOUT_MS = 110_000
 
+const EDITABLE_FORMATS = ['png', 'webp', 'jpeg']
+
 export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: { store: CountStore; now: () => Date; timeoutMs?: number }) {
   return async ({ request, env, clientIp }: GenerateContext): Promise<Response> => {
     const deadline = Date.now() + timeoutMs
@@ -28,36 +30,65 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
     if (!baseUrl) return fail({ category: 'config', message: '服务端未配置 OpenAI 反代基址' })
     const body = await request.json().catch(() => undefined)
     const prompt = body?.prompt
+    const image = body?.image
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 32000) {
       return fail({ category: 'bad_request', message: '提示词须为 1–32000 字符的文本' })
     }
+    // 带源图像即为编辑：走 Images 编辑端点（显式指定 flare，编辑端点缺省是 sunburst）
+    if (image !== undefined && !(typeof image?.b64 === 'string' && image.b64 && EDITABLE_FORMATS.includes(image.format))) {
+      return fail({ category: 'bad_request', message: '源图像须为 png、webp 或 jpeg 的 base64 数据' })
+    }
+    const mask = body.mask
+    // 蒙版须是带透明通道的 PNG，只能配合源图像使用
+    if (mask !== undefined && !(image && typeof mask?.b64 === 'string' && mask.b64 && mask.format === 'png')) {
+      return fail({ category: 'bad_request', message: '蒙版须为 png 的 base64 数据，且只能在编辑源图像时使用' })
+    }
+    // 标注引导编辑：markup 是与源图像同尺寸的透明 PNG 标注层，只作用于第一张输入图，不能与蒙版同用
+    const markup = body.markup
+    if (markup !== undefined && !(image && mask === undefined && typeof markup?.b64 === 'string' && markup.b64 && markup.format === 'png')) {
+      return fail({ category: 'bad_request', message: '标注层须为 PNG 的 base64 数据，且须配源图像、不能与蒙版同用' })
+    }
+    const dataUrl = (file: { b64: string; format: string }) => ({ image_url: `data:image/${file.format};base64,${file.b64}` })
+    const edit = image ? { images: [dataUrl(image)], ...(mask && { mask: dataUrl(mask) }), ...(markup && { markup: dataUrl(markup) }) } : {}
     const n = body.n ?? 1
     if (!Number.isInteger(n) || n < 1 || n > 4) return fail({ category: 'bad_request', message: '张数须为 1–4' })
     const outputFormat = body.outputFormat ?? 'png'
     if (!['png', 'gif', 'svg'].includes(outputFormat)) return fail({ category: 'bad_request', message: '输出格式须为 png、svg 或 gif' })
     if (outputFormat === 'svg' && n !== 1) return fail({ category: 'bad_request', message: 'SVG 一次只能出 1 张' })
+    // shortcut: 未查到编辑端点支持 SVG 输出的依据，先在本地拒绝；确认支持后删掉这一行
+    if (image && outputFormat === 'svg') return fail({ category: 'bad_request', message: 'SVG 输出不支持编辑，请改用 PNG 或 GIF' })
+    if (mask && outputFormat === 'gif') return fail({ category: 'bad_request', message: 'GIF 输出不支持蒙版' })
     const frameCount = body.frameCount ?? 9
     if (outputFormat === 'gif' && (!Number.isInteger(frameCount) || frameCount < 2 || frameCount > 16)) {
       return fail({ category: 'bad_request', message: 'GIF 帧数须为 2–16' })
     }
     // 上游的 GIF、SVG 不支持流式和预览图，只有 PNG 流式返回
     const stream = outputFormat === 'png'
+    const partialImages = stream ? 2 : 0
     const upstreamBody = stream
-      ? { model: 'gpt-image-2.6-flare', prompt, n, output_format: outputFormat, stream: true, partial_images: 2 }
-      : { model: 'gpt-image-2.6-flare', prompt, n, output_format: outputFormat, ...(outputFormat === 'gif' && { frame_count: frameCount }) }
+      ? { model: 'gpt-image-2.6-flare', prompt, ...edit, n, output_format: outputFormat, stream: true, partial_images: partialImages }
+      : { model: 'gpt-image-2.6-flare', prompt, ...edit, n, output_format: outputFormat, ...(outputFormat === 'gif' && { frame_count: frameCount }) }
 
-    // 只有不带自带 Key 的请求走站点额度；IP 只取平台注入的 clientIp，不读访客可伪造的请求头
+    // 只有不带自带 Key 的请求（生成与编辑）走站点额度；IP 只取平台注入的 clientIp，不读访客可伪造的请求头
     let siteQuota: ReturnType<typeof createSiteQuota> | undefined
+    let plan: GenerationPlan | undefined
     if (!ownKey) {
-      const dailyImageLimit = parseDailyImageLimit(env.SITE_DAILY_IMAGE_LIMIT)
-      if (!dailyImageLimit) return fail({ category: 'config', message: '服务端的每日张数上限配置无效' })
+      const config = parseSiteQuotaConfig(env)
+      if ('invalid' in config) return fail({ category: 'config', message: `服务端的站点额度配置 ${config.invalid} 无效，站点 Key 暂不可用，请填写自带 Key` })
       if (!clientIp) return fail({ category: 'config', message: '无法识别访客地址，站点 Key 暂不可用，请填写自带 Key' })
-      siteQuota = createSiteQuota({ store, now, dailyImageLimit })
+      siteQuota = createSiteQuota({ ...config, store, now })
       // 一个 GIF 是 1 张图像，最多产出 n 张
-      const check = await siteQuota.preflight(clientIp, n).catch((error) => error as Error)
+      plan = { images: n, gif: outputFormat === 'gif', prompt, inputImages: image ? 1 : 0, partialImages }
+      const check = await siteQuota.preflight(clientIp, plan).catch((error) => error as Error)
       if (check instanceof Error) {
         console.error('站点额度预检失败', check.message)
         return fail({ category: 'quota_unavailable', message: '站点额度暂时无法核对，请稍后重试或填写自带 Key' })
+      }
+      if (!check.ok && check.category === 'budget_exceeded') {
+        return fail({
+          category: check.category,
+          message: `全站今日预算不足以支付本次请求（预估最多 $${check.maxCostUsd.toFixed(2)}）。可减少张数后重试，或填写自带 Key；北京时间 0 点重置`,
+        })
       }
       if (!check.ok) {
         return fail({ category: check.category, siteQuota: check.siteQuota, message: '今日站点额度已用完，北京时间 0 点重置；填写自带 Key 可继续使用' })
@@ -66,15 +97,15 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
 
     // 只在上游完成并返回图像后按实际张数结算；失败、超时不结算。记账失败不收回已产出的图像，但要留下记录
     const settle = siteQuota
-      ? (count: number) =>
-          siteQuota.settle(clientIp!, count).catch((error: Error) => {
+      ? (count: number, usage: Usage | undefined) =>
+          siteQuota.settle(clientIp!, plan!, count, usage).catch((error: Error) => {
             console.error('站点额度结算失败', error.message)
             return undefined
           })
       : undefined
     return sseResponse(
       relayGeneration(
-        `${baseUrl}/images/generations`,
+        `${baseUrl}/images/${image ? 'edits' : 'generations'}`,
         {
           method: 'POST',
           headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
@@ -94,8 +125,8 @@ interface RelayOptions {
   /** false 时上游一次性返回 JSON（data[].b64_json），没有预览事件 */
   stream: boolean
   deadline: number
-  /** 站点 Key 请求：完成时按图像张数结算，结果随完成事件返回 */
-  settle?: (count: number) => Promise<unknown>
+  /** 站点 Key 请求：完成时按图像张数和 usage 结算，结果随完成事件返回 */
+  settle?: (count: number, usage: Usage | undefined) => Promise<unknown>
 }
 
 function relayGeneration(url: string, init: RequestInit, { redact, outputFormat, stream, deadline, settle }: RelayOptions): ReadableStream<Uint8Array> {
@@ -119,7 +150,8 @@ function relayGeneration(url: string, init: RequestInit, { redact, outputFormat,
           return send('error', upstreamError(upstream.status, error, redact))
         }
         const images: { b64: string; format: string }[] = []
-        let usage: unknown
+        // n>1 时每张图各有一个 completed 事件；各自的 usage 是单张还是累计未见文档，按单张累加（宁多勿少）
+        let usage: Usage | undefined
         let svgUsage: unknown
         try {
           if (!stream) {
@@ -132,7 +164,7 @@ function relayGeneration(url: string, init: RequestInit, { redact, outputFormat,
             if (data.type?.endsWith('.partial_image')) send('preview', { index: data.partial_image_index, b64: data.b64_json })
             else if (data.type?.endsWith('.completed')) {
               images.push({ b64: data.b64_json, format: outputFormat })
-              usage = data.usage
+              usage = addUsage(usage, data.usage)
             }
             // 其他事件类型未见文档，跳过
           }
@@ -143,7 +175,7 @@ function relayGeneration(url: string, init: RequestInit, { redact, outputFormat,
         if (!images.length) return send('error', { category: 'upstream', message: '上游应答已结束但没有返回图像' })
         const done = svgUsage ? { images, usage, svgUsage } : { images, usage }
         if (!settle) return send('done', done)
-        send('done', { ...done, siteQuota: await settle(images.length) })
+        send('done', { ...done, siteQuota: await settle(images.length, usage) })
       }
       run()
         .catch(() => {}) // 访客已断开时 enqueue 会抛错，无处可报
@@ -181,6 +213,20 @@ function upstreamError(status: number | undefined, error: OpenAIError, redact: (
               : 'other'
   const message = redact(String(error.message ?? `上游返回 HTTP ${status}`))
   return { category: 'upstream', reason, status, code, message }
+}
+
+function addUsage(sum: Usage | undefined, next: Usage | undefined): Usage | undefined {
+  if (!sum || !next) return sum ?? next
+  const add = (a?: number, b?: number) => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0))
+  return {
+    input_tokens: add(sum.input_tokens, next.input_tokens),
+    input_tokens_details: {
+      text_tokens: add(sum.input_tokens_details?.text_tokens, next.input_tokens_details?.text_tokens),
+      image_tokens: add(sum.input_tokens_details?.image_tokens, next.input_tokens_details?.image_tokens),
+    },
+    output_tokens: add(sum.output_tokens, next.output_tokens),
+    total_tokens: add(sum.total_tokens, next.total_tokens),
+  }
 }
 
 const TIMEOUT_ERROR = { category: 'timeout', message: '生成超过时限，已中止。可降低画质或复杂度后重试' }

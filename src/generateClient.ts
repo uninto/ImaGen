@@ -29,15 +29,30 @@ export async function fetchSiteQuota(): Promise<({ siteKey: true } & SiteQuota) 
   return body
 }
 
-/** 没有自带 Key 时不带 x-own-key，服务端改用站点 Key 并计入站点额度。 */
-export async function requestGeneration(request: GenerateRequest, ownKey: string | undefined, onEvent: (event: GenerateEvent) => void): Promise<void> {
+export interface EncodedImage {
+  b64: string
+  format: string
+}
+
+/** EdgeOne 云函数的请求体上限是 6MB，超出会被平台直接拒绝，所以发送前先拦下并说明原因。 */
+export const MAX_REQUEST_BYTES = 6 * 1024 * 1024
+
+/** 没有自带 Key 时不带 x-own-key，服务端改用站点 Key 并计入站点额度；edit：编辑的源图像（图像或素材）及可选蒙版，给出时走编辑端点；markup：圈画在源图像上的透明 PNG 标注层（base64），不能与蒙版同用。 */
+export async function requestGeneration(
+  request: GenerateRequest,
+  ownKey: string | undefined,
+  edit: { image: EncodedImage; mask?: EncodedImage } | undefined,
+  onEvent: (event: GenerateEvent) => void,
+  markup?: string,
+): Promise<void> {
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (ownKey) headers['x-own-key'] = ownKey
-  const response = await fetch('/api/generate', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(request),
-  })
+  const body = JSON.stringify({ ...request, ...edit, markup: markup && { b64: markup, format: 'png' } })
+  const bytes = new Blob([body]).size
+  if (bytes > MAX_REQUEST_BYTES) {
+    throw new Error(`源图像、蒙版和标注合计约 ${(bytes / 1024 / 1024).toFixed(1)}MB，超过服务器单次请求 6MB 的上限，请换用更小的图片`)
+  }
+  const response = await fetch('/api/generate', { method: 'POST', headers, body })
   if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
     throw new Error(`生成接口返回了意外的响应（HTTP ${response.status}）`)
   }

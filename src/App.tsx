@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { openWorkstation, type Generation, type Image, type ProjectSummary, type Workstation } from './workstation.ts'
-import { describeError, fetchSiteQuota, requestGeneration, type GenerateEvent, type GenerateRequest, type OutputFormat, type SiteQuota } from './generateClient.ts'
+import { openWorkstation, type DerivationNode, type Generation, type Image, type Material, type ProjectSummary, type Workstation } from './workstation.ts'
+import { describeError, fetchSiteQuota, requestGeneration, type EncodedImage, type GenerateEvent, type GenerateRequest, type OutputFormat, type SiteQuota } from './generateClient.ts'
+import { MarkupCanvas } from './MarkupCanvas.tsx'
 
 type Status = { kind: 'idle' } | { kind: 'generating' } | { kind: 'error'; message: string }
 
@@ -12,7 +13,35 @@ const DEFAULT_FRAME_COUNT = 9
 const paramsOf = ({ outputFormat, frameCount }: GenerateRequest): Record<string, string | number> =>
   outputFormat === 'gif' ? { n: 1, output_format: outputFormat, frame_count: frameCount ?? DEFAULT_FRAME_COUNT } : { n: 1, output_format: outputFormat }
 
-const imageUrl = (image: Image) => `data:image/${image.format === 'svg' ? 'svg+xml' : image.format};base64,${image.b64}`
+const flatten = (nodes: DerivationNode[]): Generation[] => nodes.flatMap((node) => [node.generation, ...flatten(node.children)])
+const descendantCount = (node: DerivationNode): number => node.children.reduce((sum, child) => sum + 1 + descendantCount(child), 0)
+const findNode = (nodes: DerivationNode[], id: string): DerivationNode | undefined =>
+  nodes.map((node) => (node.generation.id === id ? node : findNode(node.children, id))).find(Boolean)
+
+/** 编辑的源：本项目的一张图像（构成派生）或一个素材（不算派生）。 */
+type Source = { kind: 'image' | 'material'; id: string; b64: string; format: string }
+
+// 单张上传以 base64 发送会膨胀约 1/3，4MB 原图约 5.3MB，留给提示词和其余字段的余量在服务器 6MB 上限之内
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024
+const MATERIAL_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/webp': 'webp' }
+
+/** 读取访客选的图片文件；类型不受支持或过大时抛出可直接展示的错误。 */
+async function readUpload(file: File, types: Record<string, string>): Promise<EncodedImage> {
+  const format = types[file.type]
+  if (!format) throw new Error(`不支持“${file.name}”的格式，请选择 ${Object.values(types).join('、')} 图片`)
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new Error(`“${file.name}”有 ${(file.size / 1024 / 1024).toFixed(1)}MB，超过 4MB 上限（服务器单次请求最多 6MB），请压缩后再上传`)
+  }
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result as string)
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
+  return { b64: dataUrl.slice(dataUrl.indexOf(',') + 1), format }
+}
+
+const imageUrl = (image: EncodedImage) => `data:image/${image.format === 'svg' ? 'svg+xml' : image.format};base64,${image.b64}`
 
 export function App() {
   const [workstation, setWorkstation] = useState<Workstation>()
@@ -22,7 +51,15 @@ export function App() {
   const [projectId, setProjectId] = useState<string>()
   const [newProjectName, setNewProjectName] = useState('')
   const [renaming, setRenaming] = useState<{ id: string; name: string }>()
-  const [generations, setGenerations] = useState<Generation[]>([])
+  const [tree, setTree] = useState<DerivationNode[]>([])
+  const [materials, setMaterials] = useState<Material[]>([])
+  /** 编辑的源；为空时从提示词直接出图。 */
+  const [source, setSource] = useState<Source>()
+  /** 编辑时可选的蒙版（带透明通道的 PNG），换源时清空。 */
+  const [mask, setMask] = useState<EncodedImage & { name: string }>()
+  /** 是否在源图像上圈画标注；markup 是导出的标注层 PNG（base64），没画时为空。标注不能与蒙版同用。 */
+  const [markupOn, setMarkupOn] = useState(false)
+  const [markup, setMarkup] = useState<string>()
   const [detailId, setDetailId] = useState<string>()
   const [prompt, setPrompt] = useState('')
   const [outputFormat, setOutputFormat] = useState<OutputFormat>('png')
@@ -56,9 +93,23 @@ export function App() {
 
   useEffect(() => {
     setDetailId(undefined)
-    if (!workstation || !projectId) return setGenerations([])
-    workstation.listGenerations(projectId).then(setGenerations, fail('读取生成历史失败'))
+    setSource(undefined)
+    setMask(undefined)
+    if (!workstation || !projectId) return (setTree([]), setMaterials([]))
+    workstation.readDerivationTree(projectId).then(setTree, fail('读取生成历史失败'))
+    workstation.listMaterials(projectId).then(setMaterials, fail('读取素材失败'))
   }, [workstation, projectId])
+
+  useEffect(() => {
+    setMarkupOn(false)
+    setMarkup(undefined)
+  }, [source?.id])
+
+  async function reloadTree(id: string) {
+    if (!workstation) return
+    const next = await workstation.readDerivationTree(id)
+    if (id === projectIdRef.current) setTree(next)
+  }
 
   async function refreshProjects() {
     if (workstation) setProjects(await workstation.listProjects())
@@ -117,7 +168,37 @@ export function App() {
     setSavedKey(undefined)
   }
 
-  async function generate(request: GenerateRequest) {
+  function chooseSource(next: Source | undefined) {
+    setSource(next)
+    setMask(undefined)
+  }
+
+  async function uploadMaterial(file: File | undefined) {
+    if (!file || !workstation || !projectId) return
+    const targetProjectId = projectId
+    try {
+      const material = await workstation.saveMaterial(targetProjectId, await readUpload(file, MATERIAL_TYPES))
+      if (targetProjectId !== projectIdRef.current) return
+      setMaterials(await workstation.listMaterials(targetProjectId))
+      chooseSource({ kind: 'material', ...material })
+      setStatus({ kind: 'idle' })
+      promptRef.current?.focus()
+    } catch (error) {
+      fail('上传素材失败')(error)
+    }
+  }
+
+  async function chooseMask(file: File | undefined) {
+    if (!file) return
+    try {
+      setMask({ ...(await readUpload(file, { 'image/png': 'png' })), name: file.name })
+      setStatus({ kind: 'idle' })
+    } catch (error) {
+      fail('蒙版不可用')(error)
+    }
+  }
+
+  async function generate(request: GenerateRequest, source?: Source, mask?: EncodedImage, markup?: string) {
     const { prompt } = request
     if ((!savedKey && siteQuota === null) || !workstation || !projectId) return
     const targetProjectId = projectId
@@ -127,12 +208,13 @@ export function App() {
     try {
       let done: Extract<GenerateEvent, { event: 'done' }> | undefined
       let failed: Extract<GenerateEvent, { event: 'error' }> | undefined
-      await requestGeneration(request, savedKey, (e) => {
+      const edit = source && { image: { b64: source.b64, format: source.format }, ...(mask && { mask: { b64: mask.b64, format: mask.format } }) }
+      await requestGeneration(request, savedKey, edit, (e) => {
         if ((e.event === 'done' || e.event === 'error') && e.data.siteQuota) setSiteQuota(e.data.siteQuota)
         if (e.event === 'preview') setPreview({ src: `data:image/png;base64,${e.data.b64}`, index: e.data.index + 1 })
         else if (e.event === 'done') done = e
         else if (e.event === 'error') failed = e
-      })
+      }, source && markup)
       setPreview(undefined)
       if (done?.data.images.length) {
         const images = done.data.images
@@ -142,7 +224,8 @@ export function App() {
             prompt,
             model: MODEL,
             params: paramsOf(request),
-            input: { kind: 'none' },
+            input: !source ? { kind: 'none' } : source.kind === 'image' ? { kind: 'image', imageId: source.id } : { kind: 'material', materialId: source.id },
+            ...(source && markup && { markup: { b64: markup, format: 'png' } }),
             images,
           })
         } catch (error) {
@@ -150,9 +233,10 @@ export function App() {
           setUnsaved(images.map((image, index) => ({ ...image, id: `unsaved-${index}` })))
           return fail('图像未能保存到本浏览器，请立即下载')(error)
         }
+        await reloadTree(targetProjectId)
         if (targetProjectId === projectIdRef.current) {
-          setGenerations((list) => [...list, generation])
           setDetailId(generation.id)
+          chooseSource(undefined)
         }
         await refreshProjects()
         setStatus({ kind: 'idle' })
@@ -166,22 +250,67 @@ export function App() {
   }
 
   function startFrom(generation: Generation) {
-    // 沿用提示词和输出格式（含 GIF 帧数），并留在表单里方便微调后重试；早期记录没有 output_format，按 PNG 处理
+    // 沿用提示词、输出格式（含 GIF 帧数）、输入来源和标注层（派生仍以同一张图像为源，素材仍用同一素材）；早期记录没有 output_format，按 PNG 处理；蒙版不保存，不沿用；提示词留在输入框里方便微调后重试
     const { output_format, frame_count } = generation.params
     const format: OutputFormat = output_format === 'svg' || output_format === 'gif' ? output_format : 'png'
     const frames = typeof frame_count === 'number' ? frame_count : DEFAULT_FRAME_COUNT
+    const input = generation.input
+    const image = input.kind === 'image' ? generations.flatMap((g) => g.images).find((i) => i.id === input.imageId) : undefined
+    const material = input.kind === 'material' ? materials.find((m) => m.id === input.materialId) : undefined
+    const from: Source | undefined = image ? { kind: 'image', ...image } : material ? { kind: 'material', ...material } : undefined
     setPrompt(generation.prompt)
     setOutputFormat(format)
     setFrameCount(frames)
+    chooseSource(from)
     promptRef.current?.focus()
-    void generate(format === 'gif' ? { prompt: generation.prompt, outputFormat: format, frameCount: frames } : { prompt: generation.prompt, outputFormat: format })
+    const request: GenerateRequest = format === 'gif' ? { prompt: generation.prompt, outputFormat: format, frameCount: frames } : { prompt: generation.prompt, outputFormat: format }
+    void generate(request, from, undefined, from && generation.markup?.b64)
+  }
+
+  function editFrom(image: Image) {
+    chooseSource({ kind: 'image', ...image })
+    promptRef.current?.focus()
+  }
+
+  async function deleteGeneration(node: DerivationNode) {
+    const derived = descendantCount(node)
+    const warning = derived ? `它的 ${derived} 个派生也会一起删除。` : ''
+    if (!workstation || !projectId || !confirm(`删除这次生成？${warning}此操作无法撤销。`)) return
+    try {
+      await workstation.deleteGeneration(node.generation.id)
+      const doomed = new Set(flatten([node]).flatMap((g) => [g.id, ...g.images.map((image) => image.id)]))
+      if (detailId && doomed.has(detailId)) setDetailId(undefined)
+      if (source && doomed.has(source.id)) chooseSource(undefined)
+      await reloadTree(projectId)
+      await refreshProjects()
+    } catch (error) {
+      fail('删除生成失败')(error)
+    }
   }
 
   const composeRequest = (): GenerateRequest => (outputFormat === 'gif' ? { prompt, outputFormat, frameCount } : { prompt, outputFormat })
 
   const generating = status.kind === 'generating'
   const project = projects.find((p) => p.id === projectId)
-  const detail = generations.find((g) => g.id === detailId)
+  const generations = flatten(tree)
+  const detailNode = detailId ? findNode(tree, detailId) : undefined
+  const detail = detailNode?.generation
+  const sourceOwner = source?.kind === 'image' ? generations.find((g) => g.images.some((image) => image.id === source.id)) : undefined
+  const materialLabel = (id: string) => `素材 ${materials.findIndex((m) => m.id === id) + 1}`
+
+  const renderTree = (nodes: DerivationNode[]) => (
+    <ul className="tree">
+      {nodes.map(({ generation: g, children }) => (
+        <li key={g.id}>
+          <button type="button" className="history-item" aria-pressed={g.id === detailId} onClick={() => setDetailId(g.id === detailId ? undefined : g.id)}>
+            <img src={imageUrl(g.images[0])} alt="" />
+            <span className="history-prompt">{g.prompt}</span>
+          </button>
+          {children.length > 0 && renderTree(children)}
+        </li>
+      ))}
+    </ul>
+  )
 
   return (
     <div className="layout">
@@ -244,9 +373,66 @@ export function App() {
           <p className="note">Key 只保存在这个浏览器里，生成时经本站服务器转发给 OpenAI，服务器不记录也不保存。</p>
         </section>
 
-        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(composeRequest()))}>
-          <label htmlFor="prompt">提示词{project && <span className="note">（生成存入“{project.name}”）</span>}</label>
-          <textarea ref={promptRef} id="prompt" rows={4} maxLength={32000} placeholder="描述你想要的图像" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        {project && (
+          <section aria-labelledby="materials-title">
+            <h2 id="materials-title">素材</h2>
+            <div className="row">
+              <label className="secondary file-button">
+                上传素材
+                <input type="file" className="visually-hidden" accept="image/png,image/jpeg,image/webp" disabled={!workstation || generating} onChange={(e) => (void uploadMaterial(e.target.files?.[0]), (e.target.value = ''))} />
+              </label>
+              <span className="note">PNG、JPEG 或 WebP，单张不超过 4MB；只保存在本浏览器。以素材为起点的生成不算派生。</span>
+            </div>
+            {materials.length > 0 && (
+              <ul className="material-list">
+                {materials.map((m) => (
+                  <li key={m.id}>
+                    <button type="button" className="material" aria-pressed={source?.id === m.id} disabled={generating} onClick={() => chooseSource({ kind: 'material', ...m })}>
+                      <img className="thumb" src={imageUrl(m)} alt="" />
+                      <span>以{materialLabel(m.id)}编辑</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+
+        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(composeRequest(), source, markupOn ? undefined : mask, markupOn ? markup : undefined))}>
+          <label htmlFor="prompt">{source ? '修改提示词' : '提示词'}{project && <span className="note">（生成存入“{project.name}”）</span>}</label>
+          {source && (
+            <div className="row source">
+              <img className="thumb" src={imageUrl(source)} alt="" />
+              <span className="grow">
+                {source.kind === 'material'
+                  ? `基于${materialLabel(source.id)}编辑`
+                  : `基于图像编辑：${sourceOwner ? `“${sourceOwner.prompt}”的第 ${sourceOwner.images.findIndex((image) => image.id === source.id) + 1} 张` : '已选图像'}`}
+              </span>
+              <button type="button" className="link" aria-pressed={markupOn} disabled={!!mask} title={mask ? '标注不能与蒙版同用' : undefined} onClick={() => setMarkupOn(!markupOn)}>{markupOn ? '不用标注' : '圈画标注'}</button>
+              <button type="button" className="link" onClick={() => chooseSource(undefined)}>改为直接出图</button>
+            </div>
+          )}
+          {source && !markupOn && (
+            <div className="row source">
+              {mask ? (
+                <>
+                  <img className="thumb" src={imageUrl(mask)} alt="" />
+                  <span className="grow">蒙版：{mask.name}（只修改透明区域）</span>
+                  <button type="button" className="link" onClick={() => setMask(undefined)}>移除蒙版</button>
+                </>
+              ) : (
+                <>
+                  <label className="link file-button">
+                    添加蒙版
+                    <input type="file" className="visually-hidden" accept="image/png" disabled={generating} onChange={(e) => (void chooseMask(e.target.files?.[0]), (e.target.value = ''))} />
+                  </label>
+                  <span className="grow note">可选：与源图同尺寸、带透明通道的 PNG，透明处为要修改的局部；不提供则整张修改。</span>
+                </>
+              )}
+            </div>
+          )}
+          {source && markupOn && <MarkupCanvas key={source.id} image={source} onChange={setMarkup} />}
+          <textarea ref={promptRef} id="prompt" rows={4} maxLength={32000} placeholder={source ? '描述要怎样修改这张图像' : '描述你想要的图像'} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
           <div className="row options">
             <label htmlFor="output-format">输出格式</label>
             <select id="output-format" value={outputFormat} onChange={(e) => setOutputFormat(e.target.value as OutputFormat)}>
@@ -271,7 +457,7 @@ export function App() {
                 {siteQuota.remaining === 0 && '。额度已用完，填写自带 Key 可继续生成'}
               </span>
             )}
-            <button type="submit" disabled={(!savedKey && siteQuota === null) || !project || !prompt.trim() || generating}>{generating ? '生成中…' : '生成'}</button>
+            <button type="submit" disabled={(!savedKey && siteQuota === null) || !project || !prompt.trim() || generating}>{generating ? '生成中…' : source ? (markupOn && markup ? '按标注编辑' : '编辑') : '生成'}</button>
           </div>
         </form>
 
@@ -298,19 +484,13 @@ export function App() {
         {project && (
           <section aria-labelledby="history-title">
             <h2 id="history-title">生成历史</h2>
-            {generations.length === 0 ? (
+            {tree.length === 0 ? (
               <p className="note">这个项目还没有生成。</p>
             ) : (
-              <ul className="history">
-                {[...generations].reverse().map((g) => (
-                  <li key={g.id}>
-                    <button type="button" className="history-item" aria-pressed={g.id === detailId} onClick={() => setDetailId(g.id === detailId ? undefined : g.id)}>
-                      <img src={imageUrl(g.images[0])} alt="" />
-                      <span className="history-prompt">{g.prompt}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
+              <>
+                <p className="note">按派生关系排列：从某张图像继续编辑得到的生成，缩进在它下面。</p>
+                {renderTree(tree)}
+              </>
             )}
           </section>
         )}
@@ -320,12 +500,15 @@ export function App() {
             <div className="row">
               <h2 id="detail-title" className="grow">生成详情</h2>
               <button type="button" className="secondary" disabled={(!savedKey && siteQuota === null) || generating} onClick={() => startFrom(detail)}>以此再生成</button>
+              <button type="button" className="link danger" disabled={generating} onClick={() => deleteGeneration(detailNode!)}>删除</button>
             </div>
             <dl>
               <dt>提示词</dt>
               <dd>{detail.prompt}</dd>
               <dt>模型变体</dt>
               <dd>{detail.model}</dd>
+              <dt>输入</dt>
+              <dd>{detail.input.kind === 'image' ? `派生：基于本项目中的一张图像编辑${detail.markup ? '，附圈画标注' : ''}` : detail.input.kind === 'material' ? `${materialLabel(detail.input.materialId)}（不算派生）${detail.markup ? '，附圈画标注' : ''}` : '无，从提示词直接出图'}</dd>
               <dt>参数</dt>
               <dd>{Object.entries(detail.params).map(([k, v]) => `${k}=${v}`).join('，')}</dd>
               <dt>时间</dt>
@@ -336,6 +519,7 @@ export function App() {
                 <img src={imageUrl(image)} alt={`第 ${index + 1} 张图像，提示词：${detail.prompt}`} />
                 <figcaption>
                   <a href={imageUrl(image)} download={`imagen-${image.id}.${image.format}`}>下载第 {index + 1} 张</a>
+                  <button type="button" className="link" disabled={(!savedKey && siteQuota === null) || generating || !['png', 'webp', 'jpeg'].includes(image.format)} title={['png', 'webp', 'jpeg'].includes(image.format) ? undefined : 'SVG、GIF 图像不能作为编辑源'} onClick={() => editFrom(image)}>以此图编辑</button>
                 </figcaption>
               </figure>
             ))}
