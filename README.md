@@ -8,6 +8,10 @@ Vite + React 单页应用（`src/`）+ EdgeOne Node 云函数（`cloud-functions
 |---|---|
 | `OPENAI_BASE_URL` | 自建反代基址，**含 `/v1`**，如 `https://<反代域名>/v1`。未配置时生成接口返回 `config` 错误事件，不回落到 OpenAI 官方地址 |
 
+## 生成接口事件（SSE）
+
+`POST /api/generate` 依次推送：`preview`（中间预览图，可有多张）→ `done`（最终图像与 usage）或 `error`。`error.category` 为 `timeout`（临近云函数 120 秒上限时主动结束，默认 110 秒）、`upstream`（`reason` 细分：`invalid_key`、`moderation_blocked`、`insufficient_balance`、`rate_limited`、`unavailable`、`other`）等。
+
 ## 脚本
 
 - `npm run dev`：Vite 开发服务器；`/api/generate` 由 vite.config.ts 的开发中间件交给云函数 handler，env 取自本机环境变量
