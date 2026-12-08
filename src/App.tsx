@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { openWorkstation, type Generation, type Image, type ProjectSummary, type Workstation } from './workstation.ts'
+import { openWorkstation, type DerivationNode, type Generation, type Image, type ProjectSummary, type Workstation } from './workstation.ts'
 import { describeError, requestGeneration, type GenerateEvent } from './generateClient.ts'
 
 type Status = { kind: 'idle' } | { kind: 'generating' } | { kind: 'error'; message: string }
@@ -7,6 +7,11 @@ type Status = { kind: 'idle' } | { kind: 'generating' } | { kind: 'error'; messa
 // 生成接口目前固定这些参数（见 cloud-functions/api/generate.ts）
 const MODEL = 'gpt-image-2.6-flare'
 const PARAMS = { n: 1, output_format: 'png' }
+
+const flatten = (nodes: DerivationNode[]): Generation[] => nodes.flatMap((node) => [node.generation, ...flatten(node.children)])
+const descendantCount = (node: DerivationNode): number => node.children.reduce((sum, child) => sum + 1 + descendantCount(child), 0)
+const findNode = (nodes: DerivationNode[], id: string): DerivationNode | undefined =>
+  nodes.map((node) => (node.generation.id === id ? node : findNode(node.children, id))).find(Boolean)
 
 const imageUrl = (image: Image) => `data:image/${image.format === 'svg' ? 'svg+xml' : image.format};base64,${image.b64}`
 
@@ -18,7 +23,9 @@ export function App() {
   const [projectId, setProjectId] = useState<string>()
   const [newProjectName, setNewProjectName] = useState('')
   const [renaming, setRenaming] = useState<{ id: string; name: string }>()
-  const [generations, setGenerations] = useState<Generation[]>([])
+  const [tree, setTree] = useState<DerivationNode[]>([])
+  /** 编辑的源图像；为空时从提示词直接出图。 */
+  const [source, setSource] = useState<Image>()
   const [detailId, setDetailId] = useState<string>()
   const [prompt, setPrompt] = useState('')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
@@ -45,9 +52,16 @@ export function App() {
 
   useEffect(() => {
     setDetailId(undefined)
-    if (!workstation || !projectId) return setGenerations([])
-    workstation.listGenerations(projectId).then(setGenerations, fail('读取生成历史失败'))
+    setSource(undefined)
+    if (!workstation || !projectId) return setTree([])
+    workstation.readDerivationTree(projectId).then(setTree, fail('读取生成历史失败'))
   }, [workstation, projectId])
+
+  async function reloadTree(id: string) {
+    if (!workstation) return
+    const next = await workstation.readDerivationTree(id)
+    if (id === projectIdRef.current) setTree(next)
+  }
 
   async function refreshProjects() {
     if (workstation) setProjects(await workstation.listProjects())
@@ -106,7 +120,7 @@ export function App() {
     setSavedKey(undefined)
   }
 
-  async function generate(prompt: string) {
+  async function generate(prompt: string, source?: Image) {
     if (!savedKey || !workstation || !projectId) return
     const targetProjectId = projectId
     setStatus({ kind: 'generating' })
@@ -115,7 +129,7 @@ export function App() {
     try {
       let done: Extract<GenerateEvent, { event: 'done' }> | undefined
       let failed: Extract<GenerateEvent, { event: 'error' }> | undefined
-      await requestGeneration(prompt, savedKey, (e) => {
+      await requestGeneration(prompt, savedKey, source && { b64: source.b64, format: source.format }, (e) => {
         if (e.event === 'preview') setPreview({ src: `data:image/png;base64,${e.data.b64}`, index: e.data.index + 1 })
         else if (e.event === 'done') done = e
         else if (e.event === 'error') failed = e
@@ -129,7 +143,7 @@ export function App() {
             prompt,
             model: MODEL,
             params: PARAMS,
-            input: { kind: 'none' },
+            input: source ? { kind: 'image', imageId: source.id } : { kind: 'none' },
             images,
           })
         } catch (error) {
@@ -137,9 +151,10 @@ export function App() {
           setUnsaved(images.map((image, index) => ({ ...image, id: `unsaved-${index}` })))
           return fail('图像未能保存到本浏览器，请立即下载')(error)
         }
+        await reloadTree(targetProjectId)
         if (targetProjectId === projectIdRef.current) {
-          setGenerations((list) => [...list, generation])
           setDetailId(generation.id)
+          setSource(undefined)
         }
         await refreshProjects()
         setStatus({ kind: 'idle' })
@@ -153,15 +168,56 @@ export function App() {
   }
 
   function startFrom(generation: Generation) {
-    // 生成接口目前参数固定，再生成只需沿用提示词；提示词留在输入框里方便微调后重试
+    // 生成接口目前参数固定，再生成沿用提示词和输入来源（派生仍以同一张图像为源）；提示词留在输入框里方便微调后重试
+    const input = generation.input
+    const from = input.kind === 'image' ? generations.flatMap((g) => g.images).find((image) => image.id === input.imageId) : undefined
     setPrompt(generation.prompt)
+    setSource(from)
     promptRef.current?.focus()
-    void generate(generation.prompt)
+    void generate(generation.prompt, from)
+  }
+
+  function editFrom(image: Image) {
+    setSource(image)
+    promptRef.current?.focus()
+  }
+
+  async function deleteGeneration(node: DerivationNode) {
+    const derived = descendantCount(node)
+    const warning = derived ? `它的 ${derived} 个派生也会一起删除。` : ''
+    if (!workstation || !projectId || !confirm(`删除这次生成？${warning}此操作无法撤销。`)) return
+    try {
+      await workstation.deleteGeneration(node.generation.id)
+      const doomed = new Set(flatten([node]).flatMap((g) => [g.id, ...g.images.map((image) => image.id)]))
+      if (detailId && doomed.has(detailId)) setDetailId(undefined)
+      if (source && doomed.has(source.id)) setSource(undefined)
+      await reloadTree(projectId)
+      await refreshProjects()
+    } catch (error) {
+      fail('删除生成失败')(error)
+    }
   }
 
   const generating = status.kind === 'generating'
   const project = projects.find((p) => p.id === projectId)
-  const detail = generations.find((g) => g.id === detailId)
+  const generations = flatten(tree)
+  const detailNode = detailId ? findNode(tree, detailId) : undefined
+  const detail = detailNode?.generation
+  const sourceOwner = source && generations.find((g) => g.images.some((image) => image.id === source.id))
+
+  const renderTree = (nodes: DerivationNode[]) => (
+    <ul className="tree">
+      {nodes.map(({ generation: g, children }) => (
+        <li key={g.id}>
+          <button type="button" className="history-item" aria-pressed={g.id === detailId} onClick={() => setDetailId(g.id === detailId ? undefined : g.id)}>
+            <img src={imageUrl(g.images[0])} alt="" />
+            <span className="history-prompt">{g.prompt}</span>
+          </button>
+          {children.length > 0 && renderTree(children)}
+        </li>
+      ))}
+    </ul>
+  )
 
   return (
     <div className="layout">
@@ -224,12 +280,21 @@ export function App() {
           <p className="note">Key 只保存在这个浏览器里，生成时经本站服务器转发给 OpenAI，服务器不记录也不保存。</p>
         </section>
 
-        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(prompt))}>
-          <label htmlFor="prompt">提示词{project && <span className="note">（生成存入“{project.name}”）</span>}</label>
-          <textarea ref={promptRef} id="prompt" rows={4} maxLength={32000} placeholder="描述你想要的图像" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        <form className="compose" onSubmit={(event) => (event.preventDefault(), void generate(prompt, source))}>
+          <label htmlFor="prompt">{source ? '修改提示词' : '提示词'}{project && <span className="note">（生成存入“{project.name}”）</span>}</label>
+          {source && (
+            <div className="row source">
+              <img className="thumb" src={imageUrl(source)} alt="" />
+              <span className="grow">
+                基于图像编辑：{sourceOwner ? `“${sourceOwner.prompt}”的第 ${sourceOwner.images.findIndex((image) => image.id === source.id) + 1} 张` : '已选图像'}
+              </span>
+              <button type="button" className="link" onClick={() => setSource(undefined)}>改为直接出图</button>
+            </div>
+          )}
+          <textarea ref={promptRef} id="prompt" rows={4} maxLength={32000} placeholder={source ? '描述要怎样修改这张图像' : '描述你想要的图像'} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
           <div className="row end">
             {!project ? <span className="note">先新建或选择一个项目</span> : !savedKey && <span className="note">先保存自带 Key 才能生成</span>}
-            <button type="submit" disabled={!savedKey || !project || !prompt.trim() || generating}>{generating ? '生成中…' : '生成'}</button>
+            <button type="submit" disabled={!savedKey || !project || !prompt.trim() || generating}>{generating ? '生成中…' : source ? '编辑' : '生成'}</button>
           </div>
         </form>
 
@@ -256,19 +321,13 @@ export function App() {
         {project && (
           <section aria-labelledby="history-title">
             <h2 id="history-title">生成历史</h2>
-            {generations.length === 0 ? (
+            {tree.length === 0 ? (
               <p className="note">这个项目还没有生成。</p>
             ) : (
-              <ul className="history">
-                {[...generations].reverse().map((g) => (
-                  <li key={g.id}>
-                    <button type="button" className="history-item" aria-pressed={g.id === detailId} onClick={() => setDetailId(g.id === detailId ? undefined : g.id)}>
-                      <img src={imageUrl(g.images[0])} alt="" />
-                      <span className="history-prompt">{g.prompt}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
+              <>
+                <p className="note">按派生关系排列：从某张图像继续编辑得到的生成，缩进在它下面。</p>
+                {renderTree(tree)}
+              </>
             )}
           </section>
         )}
@@ -278,12 +337,15 @@ export function App() {
             <div className="row">
               <h2 id="detail-title" className="grow">生成详情</h2>
               <button type="button" className="secondary" disabled={!savedKey || generating} onClick={() => startFrom(detail)}>以此再生成</button>
+              <button type="button" className="link danger" disabled={generating} onClick={() => deleteGeneration(detailNode!)}>删除</button>
             </div>
             <dl>
               <dt>提示词</dt>
               <dd>{detail.prompt}</dd>
               <dt>模型变体</dt>
               <dd>{detail.model}</dd>
+              <dt>输入</dt>
+              <dd>{detail.input.kind === 'image' ? '派生：基于本项目中的一张图像编辑' : detail.input.kind === 'material' ? '素材' : '无，从提示词直接出图'}</dd>
               <dt>参数</dt>
               <dd>{Object.entries(detail.params).map(([k, v]) => `${k}=${v}`).join('，')}</dd>
               <dt>时间</dt>
@@ -294,6 +356,7 @@ export function App() {
                 <img src={imageUrl(image)} alt={`第 ${index + 1} 张图像，提示词：${detail.prompt}`} />
                 <figcaption>
                   <a href={imageUrl(image)} download={`imagen-${image.id}.${image.format}`}>下载第 {index + 1} 张</a>
+                  <button type="button" className="link" disabled={!savedKey || generating} onClick={() => editFrom(image)}>以此图编辑</button>
                 </figcaption>
               </figure>
             ))}

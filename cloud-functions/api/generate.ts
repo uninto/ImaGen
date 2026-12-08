@@ -21,6 +21,8 @@ function sseResponse(frames: string | ReadableStream<Uint8Array>) {
 /** 云函数单次最长 120 秒（edgeone.json maxDuration）；留出余量推送超时事件并收尾。 */
 export const GENERATE_TIMEOUT_MS = 110_000
 
+const EDITABLE_FORMATS = ['png', 'webp', 'jpeg']
+
 export function createGenerate({ timeoutMs = GENERATE_TIMEOUT_MS }: { store: CountStore; now: () => Date; timeoutMs?: number }) {
   return async ({ request, env }: GenerateContext): Promise<Response> => {
     const deadline = Date.now() + timeoutMs
@@ -29,17 +31,22 @@ export function createGenerate({ timeoutMs = GENERATE_TIMEOUT_MS }: { store: Cou
     if (!ownKey) return sseResponse(sse('error', { category: 'missing_key', message: '请先填写自带 Key' }))
     const baseUrl = env.OPENAI_BASE_URL
     if (!baseUrl) return sseResponse(sse('error', { category: 'config', message: '服务端未配置 OpenAI 反代基址' }))
-    const prompt = (await request.json().catch(() => undefined))?.prompt
+    const { prompt, image } = (await request.json().catch(() => undefined)) ?? {}
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 32000) {
       return sseResponse(sse('error', { category: 'bad_request', message: '提示词须为 1–32000 字符的文本' }))
     }
+    // 带源图像即为编辑：走 Images 编辑端点（显式指定 flare，编辑端点缺省是 sunburst）
+    if (image !== undefined && !(typeof image?.b64 === 'string' && image.b64 && EDITABLE_FORMATS.includes(image.format))) {
+      return sseResponse(sse('error', { category: 'bad_request', message: '源图像须为 png、webp 或 jpeg 的 base64 数据' }))
+    }
+    const edit = image ? { images: [{ image_url: `data:image/${image.format};base64,${image.b64}` }] } : {}
     return sseResponse(
       relayGeneration(
-        `${baseUrl}/images/generations`,
+        `${baseUrl}/images/${image ? 'edits' : 'generations'}`,
         {
           method: 'POST',
           headers: { authorization: `Bearer ${ownKey}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'gpt-image-2.6-flare', prompt, n: 1, output_format: 'png', stream: true, partial_images: 2 }),
+          body: JSON.stringify({ model: 'gpt-image-2.6-flare', prompt, ...edit, n: 1, output_format: 'png', stream: true, partial_images: 2 }),
         },
         ownKey,
         deadline,

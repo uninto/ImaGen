@@ -173,6 +173,54 @@ describe('生成接口：自带 Key 文生图', () => {
     expect(text).not.toContain(OWN_KEY)
   })
 
+  it('带源图像时走 Images 编辑端点：以 flare 编辑该图像，流式转发编辑的预览与完成事件', async () => {
+    upstream = await startFakeUpstream(() => ({
+      status: 200,
+      sse: [
+        { event: 'image_edit.partial_image', data: { type: 'image_edit.partial_image', b64_json: PREVIEW_1, partial_image_index: 0 } },
+        { event: 'image_edit.completed', data: { type: 'image_edit.completed', b64_json: PNG_B64, usage: USAGE } },
+      ],
+    }))
+
+    const { events } = await callGenerate({
+      env: { OPENAI_BASE_URL: upstream.baseUrl },
+      ownKey: OWN_KEY,
+      body: { prompt: '把猫换成柴犬', image: { b64: PREVIEW_2, format: 'png' } },
+    })
+
+    expect(events).toEqual([
+      { event: 'preview', data: { index: 0, b64: PREVIEW_1 } },
+      { event: 'done', data: { images: [{ b64: PNG_B64, format: 'png' }], usage: USAGE } },
+    ])
+    expect(upstream.requests).toHaveLength(1)
+    const sent = upstream.requests[0]
+    expect(sent.url).toBe('/v1/images/edits')
+    expect(sent.headers.authorization).toBe(`Bearer ${OWN_KEY}`)
+    expect(sent.body).toEqual({
+      model: 'gpt-image-2.6-flare',
+      prompt: '把猫换成柴犬',
+      images: [{ image_url: `data:image/png;base64,${PREVIEW_2}` }],
+      n: 1,
+      output_format: 'png',
+      stream: true,
+      partial_images: 2,
+    })
+  })
+
+  it.each([
+    { name: '源图像缺少数据', image: { format: 'png' } },
+    { name: '源图像数据为空', image: { b64: '', format: 'png' } },
+    { name: '源图像格式不受支持', image: { b64: PREVIEW_1, format: 'svg' } },
+    { name: '源图像不是对象', image: 'data:image/png;base64,abc' },
+  ])('$name 时不调用上游，推送 bad_request 错误事件', async ({ image }) => {
+    upstream = await startFakeUpstream(() => ({ status: 200, body: {} }))
+
+    const { events } = await callGenerate({ env: { OPENAI_BASE_URL: upstream.baseUrl }, ownKey: OWN_KEY, body: { prompt: '改一下', image } })
+
+    expect(events).toEqual([{ event: 'error', data: expect.objectContaining({ category: 'bad_request', message: expect.any(String) }) }])
+    expect(upstream.requests).toHaveLength(0)
+  })
+
   it('连不上反代时推送上游错误事件，Key 不出现在错误信息和日志中', async () => {
     const logs = captureLogs()
     upstream = await startFakeUpstream(() => ({ status: 200, body: {} }))

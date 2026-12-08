@@ -7,11 +7,17 @@ export type GenerateEvent =
   | { event: 'done'; data: { images: { b64: string; format: string }[]; usage?: unknown } }
   | { event: 'error'; data: GenerateError }
 
-export async function requestGeneration(prompt: string, ownKey: string, onEvent: (event: GenerateEvent) => void): Promise<void> {
+/** image：编辑的源图像，给出时走编辑端点。 */
+export async function requestGeneration(
+  prompt: string,
+  ownKey: string,
+  image: { b64: string; format: string } | undefined,
+  onEvent: (event: GenerateEvent) => void,
+): Promise<void> {
   const response = await fetch('/api/generate', {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-own-key': ownKey },
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify({ prompt, image }),
   })
   if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
     throw new Error(`生成接口返回了意外的响应（HTTP ${response.status}）`)
