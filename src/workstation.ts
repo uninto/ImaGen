@@ -2,9 +2,58 @@
 
 const DB_NAME = 'imagen'
 const SETTINGS = 'settings'
+const PROJECTS = 'projects'
+const GENERATIONS = 'generations'
 const OWN_KEY = 'ownKey'
 
+export interface Project {
+  id: string
+  name: string
+  createdAt: number
+}
+
+export interface ProjectSummary extends Project {
+  /** 最近一次生成的第一张图像；还没有生成时为空。 */
+  thumbnail?: Image
+}
+
+export type ModelVariant = 'gpt-image-2.6-flare' | 'gpt-image-2.6-sunburst'
+
+/** 生成的输入来源：无输入、某张图像（构成派生）或某个素材。 */
+export type GenerationInput = { kind: 'none' } | { kind: 'image'; imageId: string } | { kind: 'material'; materialId: string }
+
+export interface Image {
+  id: string
+  b64: string
+  format: string
+}
+
+export interface GenerationDraft {
+  prompt: string
+  model: ModelVariant
+  params: Record<string, string | number>
+  input: GenerationInput
+  images: Omit<Image, 'id'>[]
+}
+
+export interface Generation extends Omit<GenerationDraft, 'images'> {
+  id: string
+  projectId: string
+  images: Image[]
+  createdAt: number
+}
+
 export interface Workstation {
+  createProject(name: string): Promise<Project>
+  /** 按创建先后列出项目。 */
+  listProjects(): Promise<ProjectSummary[]>
+  renameProject(id: string, name: string): Promise<void>
+  /** 连同项目内全部生成一起删除。 */
+  deleteProject(id: string): Promise<void>
+  recordGeneration(projectId: string, draft: GenerationDraft): Promise<Generation>
+  /** 按时间先后列出项目内的生成。 */
+  listGenerations(projectId: string): Promise<Generation[]>
+  readGeneration(id: string): Promise<Generation | undefined>
   saveOwnKey(key: string): Promise<void>
   readOwnKey(): Promise<string | undefined>
   clearOwnKey(): Promise<void>
@@ -19,12 +68,77 @@ function settle<T>(request: IDBRequest<T>): Promise<T> {
 }
 
 export async function openWorkstation(): Promise<Workstation> {
-  const opening = indexedDB.open(DB_NAME, 1)
-  opening.onupgradeneeded = () => opening.result.createObjectStore(SETTINGS)
+  const opening = indexedDB.open(DB_NAME, 2)
+  opening.onupgradeneeded = (event) => {
+    const db = opening.result
+    if (event.oldVersion < 1) db.createObjectStore(SETTINGS)
+    if (event.oldVersion < 2) {
+      db.createObjectStore(PROJECTS, { keyPath: 'id' })
+      db.createObjectStore(GENERATIONS, { keyPath: 'id' }).createIndex('projectId', 'projectId')
+    }
+  }
   const db = await settle(opening)
-  const settings = (mode: IDBTransactionMode) => db.transaction(SETTINGS, mode).objectStore(SETTINGS)
+  const store = (name: string, mode: IDBTransactionMode) => db.transaction(name, mode).objectStore(name)
+  const settings = (mode: IDBTransactionMode) => store(SETTINGS, mode)
+  let lastCreatedAt = 0
+  // 同一毫秒内连续记录也要保持先后顺序
+  const nextCreatedAt = () => (lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1))
 
   return {
+    async createProject(name) {
+      const project: Project = { id: crypto.randomUUID(), name, createdAt: nextCreatedAt() }
+      await settle(store(PROJECTS, 'readwrite').add(project))
+      return project
+    },
+    async listProjects() {
+      const transaction = db.transaction([PROJECTS, GENERATIONS], 'readonly')
+      // shortcut: 为取缩略图读出全部生成（含图像数据），项目和历史很多时改为单独存缩略图
+      const [projects, generations] = await Promise.all([
+        settle(transaction.objectStore(PROJECTS).getAll()) as Promise<Project[]>,
+        settle(transaction.objectStore(GENERATIONS).getAll()) as Promise<Generation[]>,
+      ])
+      const latest = new Map<string, Generation>()
+      for (const generation of generations) {
+        const current = latest.get(generation.projectId)
+        if (!current || generation.createdAt > current.createdAt) latest.set(generation.projectId, generation)
+      }
+      return projects
+        .sort((a, b) => a.createdAt - b.createdAt)
+        .map((project) => ({ ...project, thumbnail: latest.get(project.id)?.images[0] }))
+    },
+    async renameProject(id, name) {
+      const projects = store(PROJECTS, 'readwrite')
+      const project = (await settle(projects.get(id))) as Project | undefined
+      if (!project) throw new Error('项目不存在')
+      await settle(projects.put({ ...project, name }))
+    },
+    async deleteProject(id) {
+      const transaction = db.transaction([PROJECTS, GENERATIONS], 'readwrite')
+      transaction.objectStore(PROJECTS).delete(id)
+      const generations = transaction.objectStore(GENERATIONS)
+      const ids = await settle(generations.index('projectId').getAllKeys(id))
+      for (const generationId of ids) generations.delete(generationId)
+      await new Promise<void>((resolve, reject) => {
+        transaction.oncomplete = () => resolve()
+        transaction.onerror = transaction.onabort = () => reject(transaction.error)
+      })
+    },
+    async recordGeneration(projectId, draft) {
+      const generation: Generation = {
+        ...draft,
+        id: crypto.randomUUID(),
+        projectId,
+        images: draft.images.map((image) => ({ ...image, id: crypto.randomUUID() })),
+        createdAt: nextCreatedAt(),
+      }
+      await settle(store(GENERATIONS, 'readwrite').add(generation))
+      return generation
+    },
+    async listGenerations(projectId) {
+      const generations = (await settle(store(GENERATIONS, 'readonly').index('projectId').getAll(projectId))) as Generation[]
+      return generations.sort((a, b) => a.createdAt - b.createdAt)
+    },
+    readGeneration: (id) => settle(store(GENERATIONS, 'readonly').get(id)) as Promise<Generation | undefined>,
     saveOwnKey: async (key) => void (await settle(settings('readwrite').put(key, OWN_KEY))),
     readOwnKey: async () => (await settle(settings('readonly').get(OWN_KEY))) as string | undefined,
     clearOwnKey: async () => void (await settle(settings('readwrite').delete(OWN_KEY))),
