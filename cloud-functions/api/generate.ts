@@ -1,10 +1,6 @@
 // 生成接口 POST /api/generate：经反代基址调 OpenAI Images API，以 SSE 返回。
-
-/** 站点额度的计数存储接缝：生产为 EdgeOne Blob，测试为内存实现。 */
-export interface CountStore {
-  get(key: string): Promise<number | undefined>
-  set(key: string, value: number): Promise<void>
-}
+import { blobCountStore } from './_blobCountStore.ts'
+import { createSiteQuota, parseDailyImageLimit, type CountStore } from './_siteQuota.ts'
 
 interface GenerateContext {
   request: Request
@@ -23,40 +19,82 @@ export const GENERATE_TIMEOUT_MS = 110_000
 
 const EDITABLE_FORMATS = ['png', 'webp', 'jpeg']
 
-export function createGenerate({ timeoutMs = GENERATE_TIMEOUT_MS }: { store: CountStore; now: () => Date; timeoutMs?: number }) {
-  return async ({ request, env }: GenerateContext): Promise<Response> => {
+export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: { store: CountStore; now: () => Date; timeoutMs?: number }) {
+  return async ({ request, env, clientIp }: GenerateContext): Promise<Response> => {
     const deadline = Date.now() + timeoutMs
+    const fail = (data: Record<string, unknown>) => sseResponse(sse('error', data))
     const ownKey = request.headers.get('x-own-key')
-    // shortcut: 只支持自带 Key；站点 Key 与站点额度由后续票接入
-    if (!ownKey) return sseResponse(sse('error', { category: 'missing_key', message: '请先填写自带 Key' }))
+    const apiKey = ownKey || env.OPENAI_SITE_KEY
+    if (!apiKey) return fail({ category: 'missing_key', message: '本站未提供站点 Key，请填写自带 Key' })
     const baseUrl = env.OPENAI_BASE_URL
-    if (!baseUrl) return sseResponse(sse('error', { category: 'config', message: '服务端未配置 OpenAI 反代基址' }))
-    const { prompt, image } = (await request.json().catch(() => undefined)) ?? {}
+    if (!baseUrl) return fail({ category: 'config', message: '服务端未配置 OpenAI 反代基址' })
+    const body = await request.json().catch(() => undefined)
+    const prompt = body?.prompt
+    const image = body?.image
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 32000) {
-      return sseResponse(sse('error', { category: 'bad_request', message: '提示词须为 1–32000 字符的文本' }))
+      return fail({ category: 'bad_request', message: '提示词须为 1–32000 字符的文本' })
     }
     // 带源图像即为编辑：走 Images 编辑端点（显式指定 flare，编辑端点缺省是 sunburst）
     if (image !== undefined && !(typeof image?.b64 === 'string' && image.b64 && EDITABLE_FORMATS.includes(image.format))) {
-      return sseResponse(sse('error', { category: 'bad_request', message: '源图像须为 png、webp 或 jpeg 的 base64 数据' }))
+      return fail({ category: 'bad_request', message: '源图像须为 png、webp 或 jpeg 的 base64 数据' })
     }
     const edit = image ? { images: [{ image_url: `data:image/${image.format};base64,${image.b64}` }] } : {}
+    const n = body.n ?? 1
+    if (!Number.isInteger(n) || n < 1 || n > 4) return fail({ category: 'bad_request', message: '张数须为 1–4' })
+    const outputFormat = body.outputFormat ?? 'png'
+    if (outputFormat !== 'png' && outputFormat !== 'gif') return fail({ category: 'bad_request', message: '输出格式须为 png 或 gif' })
+
+    // 只有不带自带 Key 的请求（生成与编辑）走站点额度；IP 只取平台注入的 clientIp，不读访客可伪造的请求头
+    let siteQuota: ReturnType<typeof createSiteQuota> | undefined
+    if (!ownKey) {
+      const dailyImageLimit = parseDailyImageLimit(env.SITE_DAILY_IMAGE_LIMIT)
+      if (!dailyImageLimit) return fail({ category: 'config', message: '服务端的每日张数上限配置无效' })
+      if (!clientIp) return fail({ category: 'config', message: '无法识别访客地址，站点 Key 暂不可用，请填写自带 Key' })
+      siteQuota = createSiteQuota({ store, now, dailyImageLimit })
+      // 一个 GIF 是 1 张图像，最多产出 n 张
+      const check = await siteQuota.preflight(clientIp, n).catch((error) => error as Error)
+      if (check instanceof Error) {
+        console.error('站点额度预检失败', check.message)
+        return fail({ category: 'quota_unavailable', message: '站点额度暂时无法核对，请稍后重试或填写自带 Key' })
+      }
+      if (!check.ok) {
+        return fail({ category: check.category, siteQuota: check.siteQuota, message: '今日站点额度已用完，北京时间 0 点重置；填写自带 Key 可继续使用' })
+      }
+    }
+
+    // 只在上游完成并返回图像后按实际张数结算；失败、超时不结算。记账失败不收回已产出的图像，但要留下记录
+    const settle = siteQuota
+      ? (count: number) =>
+          siteQuota.settle(clientIp!, count).catch((error: Error) => {
+            console.error('站点额度结算失败', error.message)
+            return undefined
+          })
+      : undefined
     return sseResponse(
       relayGeneration(
         `${baseUrl}/images/${image ? 'edits' : 'generations'}`,
         {
           method: 'POST',
-          headers: { authorization: `Bearer ${ownKey}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'gpt-image-2.6-flare', prompt, ...edit, n: 1, output_format: 'png', stream: true, partial_images: 2 }),
+          headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-image-2.6-flare', prompt, ...edit, n, output_format: outputFormat, stream: true, partial_images: 2 }),
         },
-        ownKey,
-        deadline,
+        { redact: (text) => text.replaceAll(apiKey, ownKey ? '[自带 Key]' : '[站点 Key]'), outputFormat, deadline, settle },
       ),
     )
   }
 }
 
 /** 调上游并把它的 SSE 流逐帧转成生成接口的事件：preview*，然后 done 或 error。 */
-function relayGeneration(url: string, init: RequestInit, ownKey: string, deadline: number): ReadableStream<Uint8Array> {
+interface RelayOptions {
+  /** 抹掉上游错误信息里回显的 Key */
+  redact: (text: string) => string
+  outputFormat: string
+  deadline: number
+  /** 站点 Key 请求：完成时按图像张数结算，结果随完成事件返回 */
+  settle?: (count: number) => Promise<unknown>
+}
+
+function relayGeneration(url: string, init: RequestInit, { redact, outputFormat, deadline, settle }: RelayOptions): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder()
   const abort = new AbortController()
   return new ReadableStream({
@@ -74,16 +112,16 @@ function relayGeneration(url: string, init: RequestInit, ownKey: string, deadlin
         }
         if (!upstream.ok || !upstream.body) {
           const error = (await upstream.json().catch(() => undefined))?.error ?? {}
-          return send('error', upstreamError(upstream.status, error, ownKey))
+          return send('error', upstreamError(upstream.status, error, redact))
         }
         const images: { b64: string; format: string }[] = []
         let usage: unknown
         try {
           for await (const data of upstreamEvents(upstream.body)) {
-            if (data.error) return send('error', upstreamError(undefined, data.error, ownKey))
+            if (data.error) return send('error', upstreamError(undefined, data.error, redact))
             if (data.type?.endsWith('.partial_image')) send('preview', { index: data.partial_image_index, b64: data.b64_json })
             else if (data.type?.endsWith('.completed')) {
-              images.push({ b64: data.b64_json, format: 'png' })
+              images.push({ b64: data.b64_json, format: outputFormat })
               usage = data.usage
             }
             // 其他事件类型未见文档，跳过
@@ -92,8 +130,9 @@ function relayGeneration(url: string, init: RequestInit, ownKey: string, deadlin
           if (abort.signal.aborted) return send('error', TIMEOUT_ERROR)
           return send('error', { category: 'upstream', message: '上游流意外中断' })
         }
-        if (images.length) send('done', { images, usage })
-        else send('error', { category: 'upstream', message: '上游流已结束但没有返回图像' })
+        if (!images.length) return send('error', { category: 'upstream', message: '上游流已结束但没有返回图像' })
+        if (!settle) return send('done', { images, usage })
+        send('done', { images, usage, siteQuota: await settle(images.length) })
       }
       run()
         .catch(() => {}) // 访客已断开时 enqueue 会抛错，无处可报
@@ -115,7 +154,7 @@ function relayGeneration(url: string, init: RequestInit, ownKey: string, deadlin
 interface OpenAIError { message?: string; type?: string; code?: string }
 
 /** 把上游错误归类为访客能理解的原因；分类以 error.code/type 为准，HTTP 状态兜底。 */
-function upstreamError(status: number | undefined, error: OpenAIError, ownKey: string) {
+function upstreamError(status: number | undefined, error: OpenAIError, redact: (text: string) => string) {
   const { code, type } = error
   const reason =
     code === 'moderation_blocked'
@@ -129,7 +168,7 @@ function upstreamError(status: number | undefined, error: OpenAIError, ownKey: s
             : (status ?? 0) >= 500 || type === 'service_unavailable_error'
               ? 'unavailable'
               : 'other'
-  const message = String(error.message ?? `上游返回 HTTP ${status}`).replaceAll(ownKey, '[自带 Key]')
+  const message = redact(String(error.message ?? `上游返回 HTTP ${status}`))
   return { category: 'upstream', reason, status, code, message }
 }
 
@@ -155,10 +194,4 @@ async function* upstreamEvents(body: ReadableStream<Uint8Array>): AsyncGenerator
   }
 }
 
-// shortcut: Blob 计数存储未接入（需 @edgeone/pages-blob 依赖获准），站点额度票接入前任何读写都显式报错
-const unconnectedStore: CountStore = {
-  get: () => Promise.reject(new Error('站点额度计数存储未接入')),
-  set: () => Promise.reject(new Error('站点额度计数存储未接入')),
-}
-
-export const onRequestPost = createGenerate({ store: unconnectedStore, now: () => new Date() })
+export const onRequestPost = createGenerate({ store: blobCountStore(), now: () => new Date() })

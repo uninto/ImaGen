@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { startFakeUpstream } from './support/fakeUpstream.ts'
 import { callGenerate, openGenerate, readEvents } from './support/callGenerate.ts'
+import { memoryStore } from './support/memoryStore.ts'
 
 const OWN_KEY = 'sk-own-0123456789abcdefSECRET'
 const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUg=='
@@ -157,7 +158,7 @@ describe('生成接口：自带 Key 文生图', () => {
   })
 
   it.each([
-    { name: '没有自带 Key', ownKey: undefined, baseUrl: true, body: { prompt: '一只橘猫' }, category: 'missing_key' },
+    { name: '没有自带 Key 且未配置站点 Key', ownKey: undefined, baseUrl: true, body: { prompt: '一只橘猫' }, category: 'missing_key' },
     { name: '未配置反代基址', ownKey: OWN_KEY, baseUrl: false, body: { prompt: '一只橘猫' }, category: 'config' },
     { name: '提示词为空', ownKey: OWN_KEY, baseUrl: true, body: { prompt: '  ' }, category: 'bad_request' },
     { name: '提示词不是字符串', ownKey: OWN_KEY, baseUrl: true, body: { prompt: 42 }, category: 'bad_request' },
@@ -205,6 +206,25 @@ describe('生成接口：自带 Key 文生图', () => {
       stream: true,
       partial_images: 2,
     })
+  })
+
+  it('没有自带 Key 时，编辑也走站点 Key 并受站点额度约束：完成后按张数扣额度，额度不足时不调上游', async () => {
+    upstream = await startFakeUpstream(() => ({
+      status: 200,
+      sse: [{ event: 'image_edit.completed', data: { type: 'image_edit.completed', b64_json: PNG_B64, usage: USAGE } }],
+    }))
+    const env = { OPENAI_BASE_URL: upstream.baseUrl, OPENAI_SITE_KEY: 'sk-site-edit-test', SITE_DAILY_IMAGE_LIMIT: '1' }
+    const store = memoryStore()
+    const body = { prompt: '把猫换成柴犬', image: { b64: PREVIEW_2, format: 'png' } }
+
+    const first = await callGenerate({ env, store, body })
+    expect(first.events).toEqual([{ event: 'done', data: expect.objectContaining({ siteQuota: { remaining: 0, limit: 1 } }) }])
+    expect(upstream.requests[0].url).toBe('/v1/images/edits')
+    expect(upstream.requests[0].headers.authorization).toBe('Bearer sk-site-edit-test')
+
+    const second = await callGenerate({ env, store, body })
+    expect(second.events).toEqual([{ event: 'error', data: expect.objectContaining({ category: 'quota_exhausted', siteQuota: { remaining: 0, limit: 1 } }) }])
+    expect(upstream.requests).toHaveLength(1)
   })
 
   it.each([

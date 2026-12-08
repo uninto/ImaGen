@@ -1,5 +1,6 @@
 import { createGenerate } from '../../cloud-functions/api/generate.ts'
 import { memoryStore } from './memoryStore.ts'
+import type { CountStore } from '../../cloud-functions/api/_siteQuota.ts'
 
 export interface SseEvent { event: string; data: any }
 
@@ -8,19 +9,23 @@ interface GenerateCall {
   body: unknown
   ownKey?: string
   now?: Date
+  store?: CountStore
+  /** EdgeOne 注入的访客地址；传 null 模拟平台未注入 */
+  clientIp?: string | null
+  headers?: Record<string, string>
   timeoutMs?: number
 }
 
 /** 以 EdgeOne context 的形状调用生成接口，返回尚未读取的 SSE 响应。 */
 export async function openGenerate(opts: GenerateCall) {
-  const store = memoryStore()
+  const store = opts.store ?? memoryStore()
   const onRequestPost = createGenerate({ store, now: () => opts.now ?? new Date(), timeoutMs: opts.timeoutMs })
-  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  const headers: Record<string, string> = { 'content-type': 'application/json', ...opts.headers }
   if (opts.ownKey) headers['x-own-key'] = opts.ownKey
   const response = await onRequestPost({
     request: new Request('http://localhost/api/generate', { method: 'POST', headers, body: opts.body === undefined ? 'not json' : JSON.stringify(opts.body) }),
     env: opts.env,
-    clientIp: '203.0.113.9',
+    clientIp: opts.clientIp === null ? undefined : (opts.clientIp ?? '203.0.113.9'),
   })
   return { response, store }
 }

@@ -1,4 +1,4 @@
-import type { CountStore } from '../../cloud-functions/api/generate.ts'
+import type { CountStore } from '../../cloud-functions/api/_siteQuota.ts'
 
 /** 内存计数存储：替代生产环境的 EdgeOne Blob。 */
 export function memoryStore(): CountStore & { data: Map<string, number> } {

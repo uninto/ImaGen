@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { openWorkstation, type DerivationNode, type Generation, type Image, type ProjectSummary, type Workstation } from './workstation.ts'
-import { describeError, requestGeneration, type GenerateEvent } from './generateClient.ts'
+import { describeError, fetchSiteQuota, requestGeneration, type GenerateEvent, type SiteQuota } from './generateClient.ts'
 
 type Status = { kind: 'idle' } | { kind: 'generating' } | { kind: 'error'; message: string }
 
@@ -29,6 +29,8 @@ export function App() {
   const [detailId, setDetailId] = useState<string>()
   const [prompt, setPrompt] = useState('')
   const [status, setStatus] = useState<Status>({ kind: 'idle' })
+  // undefined：查询中或查询失败；null：本站没有站点 Key
+  const [siteQuota, setSiteQuota] = useState<SiteQuota | null>()
   const [unsaved, setUnsaved] = useState<Image[]>([])
   const [preview, setPreview] = useState<{ src: string; index: number }>()
   const promptRef = useRef<HTMLTextAreaElement>(null)
@@ -48,6 +50,9 @@ export function App() {
         setProjectId(list[0]?.id)
       })
       .catch(fail('无法打开浏览器本地存储，项目和自带 Key 都无法保存'))
+    fetchSiteQuota()
+      .then((quota) => setSiteQuota(quota.siteKey ? { remaining: quota.remaining, limit: quota.limit } : null))
+      .catch((error) => console.error('站点额度查询失败', error))
   }, [])
 
   useEffect(() => {
@@ -121,7 +126,7 @@ export function App() {
   }
 
   async function generate(prompt: string, source?: Image) {
-    if (!savedKey || !workstation || !projectId) return
+    if ((!savedKey && siteQuota === null) || !workstation || !projectId) return
     const targetProjectId = projectId
     setStatus({ kind: 'generating' })
     setUnsaved([])
@@ -130,6 +135,7 @@ export function App() {
       let done: Extract<GenerateEvent, { event: 'done' }> | undefined
       let failed: Extract<GenerateEvent, { event: 'error' }> | undefined
       await requestGeneration(prompt, savedKey, source && { b64: source.b64, format: source.format }, (e) => {
+        if ((e.event === 'done' || e.event === 'error') && e.data.siteQuota) setSiteQuota(e.data.siteQuota)
         if (e.event === 'preview') setPreview({ src: `data:image/png;base64,${e.data.b64}`, index: e.data.index + 1 })
         else if (e.event === 'done') done = e
         else if (e.event === 'error') failed = e
@@ -293,8 +299,15 @@ export function App() {
           )}
           <textarea ref={promptRef} id="prompt" rows={4} maxLength={32000} placeholder={source ? '描述要怎样修改这张图像' : '描述你想要的图像'} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
           <div className="row end">
-            {!project ? <span className="note">先新建或选择一个项目</span> : !savedKey && <span className="note">先保存自带 Key 才能生成</span>}
-            <button type="submit" disabled={!savedKey || !project || !prompt.trim() || generating}>{generating ? '生成中…' : source ? '编辑' : '生成'}</button>
+            {!project && <span className="note">先新建或选择一个项目</span>}
+            {project && !savedKey && siteQuota === null && <span className="note">本站未提供站点 Key，先保存自带 Key 才能生成</span>}
+            {project && !savedKey && siteQuota && (
+              <span className="note">
+                使用站点 Key：今日剩余 {siteQuota.remaining} / {siteQuota.limit} 张，北京时间 0 点重置
+                {siteQuota.remaining === 0 && '。额度已用完，填写自带 Key 可继续生成'}
+              </span>
+            )}
+            <button type="submit" disabled={(!savedKey && siteQuota === null) || !project || !prompt.trim() || generating}>{generating ? '生成中…' : source ? '编辑' : '生成'}</button>
           </div>
         </form>
 
@@ -336,7 +349,7 @@ export function App() {
           <section className="detail" aria-labelledby="detail-title">
             <div className="row">
               <h2 id="detail-title" className="grow">生成详情</h2>
-              <button type="button" className="secondary" disabled={!savedKey || generating} onClick={() => startFrom(detail)}>以此再生成</button>
+              <button type="button" className="secondary" disabled={(!savedKey && siteQuota === null) || generating} onClick={() => startFrom(detail)}>以此再生成</button>
               <button type="button" className="link danger" disabled={generating} onClick={() => deleteGeneration(detailNode!)}>删除</button>
             </div>
             <dl>
@@ -356,7 +369,7 @@ export function App() {
                 <img src={imageUrl(image)} alt={`第 ${index + 1} 张图像，提示词：${detail.prompt}`} />
                 <figcaption>
                   <a href={imageUrl(image)} download={`imagen-${image.id}.${image.format}`}>下载第 {index + 1} 张</a>
-                  <button type="button" className="link" disabled={!savedKey || generating} onClick={() => editFrom(image)}>以此图编辑</button>
+                  <button type="button" className="link" disabled={(!savedKey && siteQuota === null) || generating} onClick={() => editFrom(image)}>以此图编辑</button>
                 </figcaption>
               </figure>
             ))}

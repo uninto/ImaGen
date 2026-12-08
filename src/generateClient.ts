@@ -2,21 +2,36 @@
 
 export type GenerateError = { category: string; reason?: string; message: string }
 
+export interface SiteQuota {
+  remaining: number
+  limit: number
+}
+
 export type GenerateEvent =
   | { event: 'preview'; data: { index: number; b64: string } }
-  | { event: 'done'; data: { images: { b64: string; format: string }[]; usage?: unknown } }
-  | { event: 'error'; data: GenerateError }
+  | { event: 'done'; data: { images: { b64: string; format: string }[]; usage?: unknown; siteQuota?: SiteQuota } }
+  | { event: 'error'; data: GenerateError & { siteQuota?: SiteQuota } }
 
-/** image：编辑的源图像，给出时走编辑端点。 */
+/** 今日站点额度；站点未提供站点 Key 时 siteKey 为 false。 */
+export async function fetchSiteQuota(): Promise<({ siteKey: true } & SiteQuota) | { siteKey: false }> {
+  const response = await fetch('/api/quota')
+  const body = await response.json().catch(() => undefined)
+  if (!response.ok || typeof body?.siteKey !== 'boolean') throw new Error(body?.error ?? `额度查询失败（HTTP ${response.status}）`)
+  return body
+}
+
+/** 没有自带 Key 时不带 x-own-key，服务端改用站点 Key 并计入站点额度；image：编辑的源图像，给出时走编辑端点。 */
 export async function requestGeneration(
   prompt: string,
-  ownKey: string,
+  ownKey: string | undefined,
   image: { b64: string; format: string } | undefined,
   onEvent: (event: GenerateEvent) => void,
 ): Promise<void> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  if (ownKey) headers['x-own-key'] = ownKey
   const response = await fetch('/api/generate', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-own-key': ownKey },
+    headers,
     body: JSON.stringify({ prompt, image }),
   })
   if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
