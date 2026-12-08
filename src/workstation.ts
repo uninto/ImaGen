@@ -4,6 +4,7 @@ const DB_NAME = 'imagen'
 const SETTINGS = 'settings'
 const PROJECTS = 'projects'
 const GENERATIONS = 'generations'
+const MATERIALS = 'materials'
 const OWN_KEY = 'ownKey'
 
 export interface Project {
@@ -26,6 +27,15 @@ export interface Image {
   id: string
   b64: string
   format: string
+}
+
+/** 访客上传、作为生成输入的图片，归属一个项目。 */
+export interface Material {
+  id: string
+  projectId: string
+  b64: string
+  format: string
+  createdAt: number
 }
 
 export interface GenerationDraft {
@@ -54,7 +64,7 @@ export interface Workstation {
   /** 按创建先后列出项目。 */
   listProjects(): Promise<ProjectSummary[]>
   renameProject(id: string, name: string): Promise<void>
-  /** 连同项目内全部生成一起删除。 */
+  /** 连同项目内全部生成和素材一起删除。 */
   deleteProject(id: string): Promise<void>
   /** 以图像为输入时，该图像须属于同一项目，否则拒绝记录。 */
   recordGeneration(projectId: string, draft: GenerationDraft): Promise<Generation>
@@ -65,6 +75,10 @@ export interface Workstation {
   readDerivationTree(projectId: string): Promise<DerivationNode[]>
   /** 连同它的整棵派生子树一起删除。 */
   deleteGeneration(id: string): Promise<void>
+  saveMaterial(projectId: string, material: Pick<Material, 'b64' | 'format'>): Promise<Material>
+  /** 按上传先后列出项目内的素材。 */
+  listMaterials(projectId: string): Promise<Material[]>
+  readMaterial(id: string): Promise<Material | undefined>
   saveOwnKey(key: string): Promise<void>
   readOwnKey(): Promise<string | undefined>
   clearOwnKey(): Promise<void>
@@ -100,7 +114,7 @@ function derivationTree(generations: Generation[]): DerivationNode[] {
 const byCreatedAt = (generations: Generation[]) => generations.sort((a, b) => a.createdAt - b.createdAt)
 
 export async function openWorkstation(): Promise<Workstation> {
-  const opening = indexedDB.open(DB_NAME, 2)
+  const opening = indexedDB.open(DB_NAME, 3)
   opening.onupgradeneeded = (event) => {
     const db = opening.result
     if (event.oldVersion < 1) db.createObjectStore(SETTINGS)
@@ -108,6 +122,7 @@ export async function openWorkstation(): Promise<Workstation> {
       db.createObjectStore(PROJECTS, { keyPath: 'id' })
       db.createObjectStore(GENERATIONS, { keyPath: 'id' }).createIndex('projectId', 'projectId')
     }
+    if (event.oldVersion < 3) db.createObjectStore(MATERIALS, { keyPath: 'id' }).createIndex('projectId', 'projectId')
   }
   const db = await settle(opening)
   // 其他标签页升级库版本时让出连接，否则对方的打开会一直挂起
@@ -147,11 +162,12 @@ export async function openWorkstation(): Promise<Workstation> {
       await settle(projects.put({ ...project, name }))
     },
     async deleteProject(id) {
-      const transaction = db.transaction([PROJECTS, GENERATIONS], 'readwrite')
+      const transaction = db.transaction([PROJECTS, GENERATIONS, MATERIALS], 'readwrite')
       transaction.objectStore(PROJECTS).delete(id)
-      const generations = transaction.objectStore(GENERATIONS)
-      const ids = await settle(generations.index('projectId').getAllKeys(id))
-      for (const generationId of ids) generations.delete(generationId)
+      for (const name of [GENERATIONS, MATERIALS]) {
+        const owned = transaction.objectStore(name)
+        for (const key of await settle(owned.index('projectId').getAllKeys(id))) owned.delete(key)
+      }
       await completion(transaction)
     },
     async recordGeneration(projectId, draft) {
@@ -162,11 +178,16 @@ export async function openWorkstation(): Promise<Workstation> {
         images: draft.images.map((image) => ({ ...image, id: crypto.randomUUID() })),
         createdAt: nextCreatedAt(),
       }
-      const generations = store(GENERATIONS, 'readwrite')
+      const transaction = db.transaction([GENERATIONS, MATERIALS], 'readwrite')
+      const generations = transaction.objectStore(GENERATIONS)
       const { input } = draft
       if (input.kind === 'image') {
         const siblings = (await settle(generations.index('projectId').getAll(projectId))) as Generation[]
         if (!siblings.some((g) => g.images.some((image) => image.id === input.imageId))) throw new Error('派生的源图像不在本项目中')
+      }
+      if (input.kind === 'material') {
+        const material = (await settle(transaction.objectStore(MATERIALS).get(input.materialId))) as Material | undefined
+        if (material?.projectId !== projectId) throw new Error('所用素材不在本项目中')
       }
       await settle(generations.add(generation))
       return generation
@@ -188,6 +209,16 @@ export async function openWorkstation(): Promise<Workstation> {
       for (const doomed of subtree(find(derivationTree(all))!)) generations.delete(doomed)
       await completion(transaction)
     },
+    async saveMaterial(projectId, { b64, format }) {
+      const material: Material = { id: crypto.randomUUID(), projectId, b64, format, createdAt: nextCreatedAt() }
+      await settle(store(MATERIALS, 'readwrite').add(material))
+      return material
+    },
+    async listMaterials(projectId) {
+      const materials = (await settle(store(MATERIALS, 'readonly').index('projectId').getAll(projectId))) as Material[]
+      return materials.sort((a, b) => a.createdAt - b.createdAt)
+    },
+    readMaterial: (id) => settle(store(MATERIALS, 'readonly').get(id)) as Promise<Material | undefined>,
     readGeneration: (id) => settle(store(GENERATIONS, 'readonly').get(id)) as Promise<Generation | undefined>,
     saveOwnKey: async (key) => void (await settle(settings('readwrite').put(key, OWN_KEY))),
     readOwnKey: async () => (await settle(settings('readonly').get(OWN_KEY))) as string | undefined,

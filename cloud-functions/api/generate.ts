@@ -38,11 +38,18 @@ export function createGenerate({ store, now, timeoutMs = GENERATE_TIMEOUT_MS }: 
     if (image !== undefined && !(typeof image?.b64 === 'string' && image.b64 && EDITABLE_FORMATS.includes(image.format))) {
       return fail({ category: 'bad_request', message: '源图像须为 png、webp 或 jpeg 的 base64 数据' })
     }
-    const edit = image ? { images: [{ image_url: `data:image/${image.format};base64,${image.b64}` }] } : {}
+    const mask = body.mask
+    // 蒙版须是带透明通道的 PNG，只能配合源图像使用
+    if (mask !== undefined && !(image && typeof mask?.b64 === 'string' && mask.b64 && mask.format === 'png')) {
+      return fail({ category: 'bad_request', message: '蒙版须为 png 的 base64 数据，且只能在编辑源图像时使用' })
+    }
+    const dataUrl = (file: { b64: string; format: string }) => ({ image_url: `data:image/${file.format};base64,${file.b64}` })
+    const edit = image ? { images: [dataUrl(image)], ...(mask && { mask: dataUrl(mask) }) } : {}
     const n = body.n ?? 1
     if (!Number.isInteger(n) || n < 1 || n > 4) return fail({ category: 'bad_request', message: '张数须为 1–4' })
     const outputFormat = body.outputFormat ?? 'png'
     if (outputFormat !== 'png' && outputFormat !== 'gif') return fail({ category: 'bad_request', message: '输出格式须为 png 或 gif' })
+    if (mask && outputFormat === 'gif') return fail({ category: 'bad_request', message: 'GIF 输出不支持蒙版' })
 
     // 只有不带自带 Key 的请求（生成与编辑）走站点额度；IP 只取平台注入的 clientIp，不读访客可伪造的请求头
     let siteQuota: ReturnType<typeof createSiteQuota> | undefined

@@ -241,6 +241,43 @@ describe('生成接口：自带 Key 文生图', () => {
     expect(upstream.requests).toHaveLength(0)
   })
 
+  it('带蒙版时把蒙版连同源图像一起交给编辑端点，只改动蒙版标出的局部', async () => {
+    upstream = await startFakeUpstream(() => ({
+      status: 200,
+      sse: [{ event: 'image_edit.completed', data: { type: 'image_edit.completed', b64_json: PNG_B64, usage: USAGE } }],
+    }))
+
+    const { events } = await callGenerate({
+      env: { OPENAI_BASE_URL: upstream.baseUrl },
+      ownKey: OWN_KEY,
+      body: { prompt: '把天空换成晚霞', image: { b64: PREVIEW_2, format: 'jpeg' }, mask: { b64: PREVIEW_1, format: 'png' } },
+    })
+
+    expect(events).toEqual([{ event: 'done', data: { images: [{ b64: PNG_B64, format: 'png' }], usage: USAGE } }])
+    const sent = upstream.requests[0]
+    expect(sent.url).toBe('/v1/images/edits')
+    expect(sent.body).toEqual(
+      expect.objectContaining({
+        images: [{ image_url: `data:image/jpeg;base64,${PREVIEW_2}` }],
+        mask: { image_url: `data:image/png;base64,${PREVIEW_1}` },
+      }),
+    )
+  })
+
+  it.each([
+    { name: '蒙版没有源图像', body: { prompt: '改一下', mask: { b64: PREVIEW_1, format: 'png' } } },
+    { name: '蒙版不是带透明通道的 PNG', body: { prompt: '改一下', image: { b64: PREVIEW_2, format: 'png' }, mask: { b64: PREVIEW_1, format: 'jpeg' } } },
+    { name: '蒙版数据为空', body: { prompt: '改一下', image: { b64: PREVIEW_2, format: 'png' }, mask: { b64: '', format: 'png' } } },
+    { name: '蒙版用于 GIF 输出', body: { prompt: '改一下', image: { b64: PREVIEW_2, format: 'png' }, mask: { b64: PREVIEW_1, format: 'png' }, outputFormat: 'gif' } },
+  ])('$name 时不调用上游，推送 bad_request 错误事件', async ({ body }) => {
+    upstream = await startFakeUpstream(() => ({ status: 200, body: {} }))
+
+    const { events } = await callGenerate({ env: { OPENAI_BASE_URL: upstream.baseUrl }, ownKey: OWN_KEY, body })
+
+    expect(events).toEqual([{ event: 'error', data: expect.objectContaining({ category: 'bad_request', message: expect.any(String) }) }])
+    expect(upstream.requests).toHaveLength(0)
+  })
+
   it('连不上反代时推送上游错误事件，Key 不出现在错误信息和日志中', async () => {
     const logs = captureLogs()
     upstream = await startFakeUpstream(() => ({ status: 200, body: {} }))

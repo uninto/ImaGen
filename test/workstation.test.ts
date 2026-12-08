@@ -125,7 +125,8 @@ describe('工作站模块：派生树', () => {
     const fromSecond = await workstation.recordGeneration(project.id, derivedFrom(root.images[1].id))
     const fromFirstAgain = await workstation.recordGeneration(project.id, derivedFrom(root.images[0].id))
     const grandchild = await workstation.recordGeneration(project.id, derivedFrom(fromSecond.images[0].id))
-    const fromMaterial = await workstation.recordGeneration(project.id, { ...draft, input: { kind: 'material', materialId: 'm-1' } })
+    const material = await workstation.saveMaterial(project.id, { b64: 'bWF0ZXJpYWw=', format: 'png' })
+    const fromMaterial = await workstation.recordGeneration(project.id, { ...draft, input: { kind: 'material', materialId: material.id } })
 
     const tree = await (await reopen(workstation)).readDerivationTree(project.id)
     expect(ids(tree)).toEqual([[root.id, [fromFirst.id, [fromSecond.id, [grandchild.id]], fromFirstAgain.id]], fromMaterial.id])
@@ -181,6 +182,53 @@ describe('工作站模块：删除生成', () => {
     expect((await workstation.listProjects())[0].thumbnail).toEqual(root.images[0])
     await workstation.deleteGeneration(root.id)
     expect((await workstation.listProjects())[0].thumbnail).toBeUndefined()
+  })
+})
+
+describe('工作站模块：素材', () => {
+  it('上传的素材重新打开后仍可按项目列出并读取', async () => {
+    const workstation = await openWorkstation()
+    const project = await workstation.createProject('自拍')
+    const other = await workstation.createProject('风景')
+    const material = await workstation.saveMaterial(project.id, { b64: 'bWF0ZXJpYWw=', format: 'jpeg' })
+
+    const reopened = await reopen(workstation)
+    expect(await reopened.listMaterials(project.id)).toEqual([material])
+    expect(await reopened.listMaterials(other.id)).toEqual([])
+    expect(await reopened.readMaterial(material.id)).toEqual(expect.objectContaining({ projectId: project.id, b64: 'bWF0ZXJpYWw=', format: 'jpeg' }))
+  })
+})
+
+describe('工作站模块：以素材为输入的生成', () => {
+  it('记录所用素材作为来源，且不进入派生关系：它是树根，素材再次使用时也只产生新的根', async () => {
+    const workstation = await openWorkstation()
+    const project = await workstation.createProject('自拍')
+    const material = await workstation.saveMaterial(project.id, { b64: 'bWF0ZXJpYWw=', format: 'png' })
+    const first = await workstation.recordGeneration(project.id, { ...draft, input: { kind: 'material', materialId: material.id } })
+    const again = await workstation.recordGeneration(project.id, { ...draft, input: { kind: 'material', materialId: material.id } })
+
+    const reopened = await reopen(workstation)
+    expect((await reopened.readGeneration(first.id))?.input).toEqual({ kind: 'material', materialId: material.id })
+    expect(ids(await reopened.readDerivationTree(project.id))).toEqual([first.id, again.id])
+  })
+
+  it('不能以其他项目或不存在的素材为输入记录生成', async () => {
+    const workstation = await openWorkstation()
+    const mine = await workstation.createProject('甲')
+    const other = await workstation.createProject('乙')
+    const elsewhere = await workstation.saveMaterial(other.id, { b64: 'bWF0ZXJpYWw=', format: 'png' })
+    for (const materialId of [elsewhere.id, 'missing']) {
+      await expect(workstation.recordGeneration(mine.id, { ...draft, input: { kind: 'material', materialId } })).rejects.toThrow()
+    }
+    expect(await workstation.listGenerations(mine.id)).toEqual([])
+  })
+
+  it('删除项目时一并删除它的素材', async () => {
+    const workstation = await openWorkstation()
+    const project = await workstation.createProject('甲')
+    const material = await workstation.saveMaterial(project.id, { b64: 'bWF0ZXJpYWw=', format: 'png' })
+    await workstation.deleteProject(project.id)
+    expect(await (await reopen(workstation)).readMaterial(material.id)).toBeUndefined()
   })
 })
 
