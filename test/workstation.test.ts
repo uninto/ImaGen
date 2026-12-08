@@ -133,6 +133,24 @@ describe('工作站模块：派生树', () => {
     expect(tree[0].generation).toEqual(root)
   })
 
+  it('标注引导编辑的生成连同标注层一起记录，重新打开后仍在，且仍是源图像的派生', async () => {
+    const workstation = await openWorkstation()
+    const project = await workstation.createProject('厨房')
+    const root = await workstation.recordGeneration(project.id, draft)
+    const markup = { b64: 'bWFya3Vw', format: 'png' }
+    const guided = await workstation.recordGeneration(project.id, {
+      ...draft,
+      prompt: '把圈出的杯子换成花瓶',
+      input: { kind: 'image', imageId: root.images[0].id },
+      markup,
+    })
+
+    const reopened = await reopen(workstation)
+    expect((await reopened.readGeneration(guided.id))?.markup).toEqual(markup)
+    const [tree] = await reopened.readDerivationTree(project.id)
+    expect(tree.children.map((node) => node.generation.id)).toEqual([guided.id])
+  })
+
   it('树只包含本项目的生成', async () => {
     const workstation = await openWorkstation()
     const mine = await workstation.createProject('甲')

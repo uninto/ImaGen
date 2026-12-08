@@ -227,6 +227,40 @@ describe('生成接口：自带 Key 文生图', () => {
     expect(upstream.requests).toHaveLength(1)
   })
 
+  it('带标注层时以标注引导编辑：源图像作为第一张输入图，标注层作为 markup 一起发给编辑端点', async () => {
+    upstream = await startFakeUpstream(() => ({
+      status: 200,
+      sse: [{ event: 'image_edit.completed', data: { type: 'image_edit.completed', b64_json: PNG_B64, usage: USAGE } }],
+    }))
+
+    const { events } = await callGenerate({
+      env: { OPENAI_BASE_URL: upstream.baseUrl },
+      ownKey: OWN_KEY,
+      body: { prompt: '把圈出的杯子换成花瓶，并去掉红圈', image: { b64: PREVIEW_2, format: 'jpeg' }, markup: { b64: PREVIEW_1, format: 'png' } },
+    })
+
+    expect(events).toEqual([{ event: 'done', data: { images: [{ b64: PNG_B64, format: 'png' }], usage: USAGE } }])
+    const sent = upstream.requests[0]
+    expect(sent.url).toBe('/v1/images/edits')
+    expect(sent.body.images).toEqual([{ image_url: `data:image/jpeg;base64,${PREVIEW_2}` }])
+    expect(sent.body.markup).toEqual({ image_url: `data:image/png;base64,${PREVIEW_1}` })
+    expect(sent.body).not.toHaveProperty('mask')
+  })
+
+  it.each([
+    { name: '标注层没有源图像', body: { markup: { b64: PREVIEW_1, format: 'png' } } },
+    { name: '标注层不是 PNG', body: { image: { b64: PREVIEW_2, format: 'png' }, markup: { b64: PREVIEW_1, format: 'jpeg' } } },
+    { name: '标注层数据为空', body: { image: { b64: PREVIEW_2, format: 'png' }, markup: { b64: '', format: 'png' } } },
+    { name: '标注层与蒙版同用', body: { image: { b64: PREVIEW_2, format: 'png' }, markup: { b64: PREVIEW_1, format: 'png' }, mask: { b64: PREVIEW_1, format: 'png' } } },
+  ])('$name 时不调用上游，推送 bad_request 错误事件', async ({ body }) => {
+    upstream = await startFakeUpstream(() => ({ status: 200, body: {} }))
+
+    const { events } = await callGenerate({ env: { OPENAI_BASE_URL: upstream.baseUrl }, ownKey: OWN_KEY, body: { prompt: '改这里', ...body } })
+
+    expect(events).toEqual([{ event: 'error', data: expect.objectContaining({ category: 'bad_request', message: expect.any(String) }) }])
+    expect(upstream.requests).toHaveLength(0)
+  })
+
   it.each([
     { name: '源图像缺少数据', image: { format: 'png' } },
     { name: '源图像数据为空', image: { b64: '', format: 'png' } },
